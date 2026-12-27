@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Dec 2026 17:27:16 +0100
+Subject: [PATCH 2/5] b67: take the power control data from a file for other
+ boards
+
+The tables of the power control and the setting of the power detector are those
+of an ASUS RT-AX55. On another board the detector reads another voltage at the
+same power, so the loop would turn the gain of the amplifier up too far.
+
+Compute them from the board's data, b67/<compatible>-2g.txt with lines of the
+vendor's NVRAM, as brcmfmac has it. Do not transmit without that file on any
+other board. There is none for the 5 GHz radio of the BCM6755 yet.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+ b67-next/b67.h    |  14 +++++
+ b67-next/main.c   | 156 ++++++++++++++++++++++++++++++++++++++++++++++
+ b67-next/phy_ax.c |  19 ++++--
+ 3 files changed, 184 insertions(+), 5 deletions(-)
+
+diff --git a/b67-next/b67.h b/b67-next/b67.h
+index fee6220..757d579 100644
+--- a/b67-next/b67.h
++++ b/b67-next/b67.h
+@@ -363,6 +363,19 @@ enum {
+ /* The minor revision of the 802.11 core, in the I/O status of its wrapper */
+ #define B67_IOST_CORE_MINOR		0x000F0000
+ 
++/*
++ * What is of the board in the 2.4 GHz power control (b67_request_board()): the
++ * ADC of each core's power detector, the power at each reading in 0.25 dBm (20
++ * MHz in bits 0-6, 40 MHz in 8-14, CCK in 16-22) and the shifts of the power.
++ * The tables of the driver are those of an ASUS RT-AX55.
++ */
++struct b67_board {
++	bool valid;
++	u16 detector[2];	/* Vmid << 3 | Av */
++	u32 est_power[2][128];
++	u32 shift[64];
++};
++
+ /* The firmware files, in the order they are requested */
+ enum b67_fw_file {
+ 	B67_FW_UCODE,
+@@ -1466,6 +1479,7 @@ struct b67_wl {
+ 	u8 rx_algo[B67_RX_KEYS];
+ 	u8 rx_mic[B67_RX_KEYS];
+ 	const struct firmware *fw[B67_NR_FW];
++	struct b67_board board;
+ 	struct b67_phy_ax ax;
+ 	u16 chanspec;
+ 	int power;			/* Its limit in dBm, INT_MAX if none */
+diff --git a/b67-next/main.c b/b67-next/main.c
+index c2bebfb..3bce359 100644
+--- a/b67-next/main.c
++++ b/b67-next/main.c
+@@ -26,6 +26,7 @@
+ #include <linux/module.h>
+ #include <linux/etherdevice.h>
+ #include <linux/firmware.h>
++#include <linux/of.h>
+ #include <linux/workqueue.h>
+ #include <linux/kthread.h>
+ #include <linux/sched.h>
+@@ -11252,6 +11253,159 @@ void b67_unprepare(struct b67_wl *wl)
+ 	b67_release_all_fw(wl);
+ }
+ 
++/*
++ * A parameter of the board's data: its @n numbers, separated by commas, in the
++ * line "name=..." of @text, which ends in a 0. More of them are not an error.
++ */
++static bool b67_board_param(const char *text, const char *name, int *val,
++			    unsigned int n)
++{
++	size_t len = strlen(name);
++	const char *p = text;
++	unsigned int i;
++	char *end;
++
++	while (strncmp(p, name, len) || p[len] != '=') {
++		p = strchr(p, '\n');
++		if (!p)
++			return false;
++		p++;
++	}
++	p += len + 1;
++	for (i = 0; i < n; i++) {
++		if (i && *p++ != ',')
++			return false;
++		val[i] = simple_strtol(p, &end, 0);
++		if (end == p)
++			return false;
++		p = end;
++	}
++	return true;
++}
++
++/*
++ * The power in 0.25 dBm at each reading of a core's power detector, from the
++ * four numbers of its curve: as the stock driver computes it, for the two
++ * kinds of detectors. All of it fits into 32 bits.
++ */
++static bool b67_board_curve(const char *text, const char *name,
++			    unsigned int core, u8 power[128])
++{
++	int p[4], t, v;
++	char key[16];
++
++	snprintf(key, sizeof(key), "%s%u", name, core);
++	if (!b67_board_param(text, key, p, ARRAY_SIZE(p)))
++		return false;
++	for (t = 0; t < ARRAY_SIZE(p); t++)
++		p[t] = (s16)p[t];
++	for (t = 0; t < 128; t++) {
++		if (p[2] <= 0) {
++			v = 128 * p[0] + t * p[1] / 2 + t * t * p[2] / 128 +
++			    t * p[3] / (t - 128);
++			v /= 8192;
++		} else {
++			v = 16 * p[0] + t * t * p[1] / 4096;
++			if (t && t * t == 2 * p[3])
++				return false;
++			if (t)
++				v += t * t * p[2] / (t * t - 2 * p[3]);
++			v /= 1024;
++		}
++		power[t] = clamp(v, 0, 127);
++		/* More power is a lower reading */
++		if (t && power[t] > power[t - 1])
++			return false;
++	}
++	/* From at least 20 dBm down to at most 15 dBm */
++	return power[0] >= 80 && power[127] <= 60;
++}
++
++static bool b67_board_parse(const char *text, struct b67_board *b)
++{
++	static const char * const curves[] = { "pa2ga", "pa2g40a", "pa2g20ccka" };
++	unsigned int core, i, t;
++	u8 power[128];
++	int v[2];
++
++	/* An external power amplifier has curves of another kind */
++	if (!b67_board_param(text, "epagain2g", v, 1) || v[0])
++		return false;
++
++	memset(b, 0, sizeof(*b));
++	for (core = 0; core < ARRAY_SIZE(b->detector); core++) {
++		if (!b67_board_param(text, core ? "AvVmid_c1" : "AvVmid_c0",
++				     v, 2))
++			return false;
++		b->detector[core] = v[1] << 3 | (v[0] & 7);
++		for (i = 0; i < ARRAY_SIZE(curves); i++) {
++			if (!b67_board_curve(text, curves[i], core, power))
++				return false;
++			for (t = 0; t < 128; t++)
++				b->est_power[core][t] |= power[t] << (8 * i);
++		}
++	}
++
++	/* The shifts of 20 MHz in 40 MHz and of CCK, for both cores the same */
++	for (i = 0; i < 2; i++) {
++		if (!b67_board_param(text, i ? "pdoffsetcck20m" :
++				     "pdoffset20in40m2g", v, 1))
++			return false;
++		t = (u8)sign_extend32(v[0], 3);
++		t |= t << 8;
++		b->shift[i ? 16 : 2] = t;
++		b->shift[i ? 18 : 4] = t;
++	}
++	b->valid = true;
++	return true;
++}
++
++/*
++ * The board's data of the 2.4 GHz power control: b67/<compatible>-2g.txt, lines
++ * of the vendor's NVRAM without the number of the radio. Without them the
++ * tables of the driver are in force, those of an ASUS RT-AX55: on another board
++ * the power control would read a wrong power and drive the amplifier too hard.
++ * So no transmission without the file on any other board.
++ */
++static int b67_request_board(struct b67_wl *wl)
++{
++	struct device *dev = &wl->core->dev;
++	struct b67_board *b = &wl->board;
++	const struct firmware *blob;
++	const char *machine;
++	char name[80];
++	char *text;
++	int err;
++
++	b->valid = false;
++	err = of_property_read_string(of_root, "compatible", &machine);
++	if (!err && b67_band_2g(wl)) {
++		snprintf(name, sizeof(name), "b67/%s-2g.txt", machine);
++		err = firmware_request_nowarn(&blob, name, dev);
++	} else {
++		err = -ENOENT;	/* TODO: the 5 GHz radio */
++	}
++	if (err) {
++		if (!b67_tx_enabled() || of_machine_is_compatible("asus,rt-ax55"))
++			return 0;
++		dev_err(dev, "no power control data of this board for %s GHz: no transmission\n",
++			b67_band_2g(wl) ? "2.4" : "5");
++		return err;
++	}
++
++	text = kmemdup_nul(blob->data, blob->size, GFP_KERNEL);
++	release_firmware(blob);
++	if (!text)
++		return -ENOMEM;
++	if (!b67_board_parse(text, b)) {
++		dev_err(dev, "%s: not the data of a board that b67 can drive\n",
++			name);
++		err = -EINVAL;
++	}
++	kfree(text);
++	return err;
++}
++
+ /* The chanspec, the firmware and the DMA memory an up needs */
+ int b67_prepare(struct b67_wl *wl)
+ {
+@@ -11261,6 +11415,8 @@ int b67_prepare(struct b67_wl *wl)
+ 	err = b67_chanspec(wl);
+ 	if (!err)
+ 		err = b67_request_all_fw(wl);
++	if (!err)
++		err = b67_request_board(wl);
+ 	if (err)
+ 		goto out;
+ 	wl->rx = b67_rx_alloc(wl, b67_band_2g(wl) ?
+diff --git a/b67-next/phy_ax.c b/b67-next/phy_ax.c
+index c666410..5cb4ddb 100644
+--- a/b67-next/phy_ax.c
++++ b/b67-next/phy_ax.c
+@@ -2242,6 +2242,8 @@ static void b67_phy_ax_deltaphase_setup(struct b67_wl *wl,
+ static void b67_phy_ax_0601_setup(struct b67_wl *wl,
+ 				  const struct b67_phy_ax_tune *t)
+ {
++	const u16 *detector = !t->is_5g && wl->board.valid ?
++			      wl->board.detector : NULL;
+ 	unsigned int core;
+ 	u16 co;
+ 
+@@ -2252,10 +2254,12 @@ static void b67_phy_ax_0601_setup(struct b67_wl *wl,
+ 	b67_radio_ax_rewrite(wl, 0x0288);
+ 	b67_phy_ax_tbl_lock(wl);
+ 	b67_axtab_peek_locked(wl, 0x07, 0x3cd, 16, 1);
+-	b67_axtab_write_locked(wl, 0x07, 0x3cd, 16, 0x0284);
++	b67_axtab_write_locked(wl, 0x07, 0x3cd, 16,
++			       detector ? detector[0] : 0x0284);
+ 	b67_axtab_peek_locked(wl, 0x07, 0x3dd, 16, 1);
+ 	b67_phy_ax_gap(t, 33, 0, 0, 0);
+-	b67_axtab_write_locked(wl, 0x07, 0x3dd, 16, 0x0284);
++	b67_axtab_write_locked(wl, 0x07, 0x3dd, 16,
++			       detector ? detector[1] : 0x0284);
+ 	b67_phy_ax_tbl_unlock(wl);
+ 	b67_phy_ax_tbl_lock(wl);
+ 	if (!t->sw)
+@@ -5300,19 +5304,24 @@ static void b67_phy_ax_est_power(struct b67_wl *wl,
+ 				 const struct b67_phy_ax_tune *t)
+ {
+ 	const struct b67_phy_ax_chandata *d = t->cs->data;
++	const struct b67_board *b = !t->is_5g && wl->board.valid ?
++				    &wl->board : NULL;
+ 
+ 	b67_phy_ax_gap(t, 34, 36, 30, 34);
+ 	b67_phy_ax_tbl_lock(wl);
+-	b67_axtab_write_bulk_locked(wl, 0x40, 0x000, 32, 128, d->tab_40);
++	b67_axtab_write_bulk_locked(wl, 0x40, 0x000, 32, 128,
++				    b ? b->est_power[0] : d->tab_40);
+ 	b67_phy_ax_gap(t, 278, 295, 259, 261);
+ 	b67_phy_ax_tbl_unlock(wl);
+ 	b67_phy_ax_gap(t, 26, 31, 25, 28);
+ 	b67_phy_ax_tbl_lock(wl);
+-	b67_axtab_write_bulk_locked(wl, 0x60, 0x000, 32, 128, d->tab_60);
++	b67_axtab_write_bulk_locked(wl, 0x60, 0x000, 32, 128,
++				    b ? b->est_power[1] : d->tab_60);
+ 	b67_phy_ax_gap(t, 290, 286, 259, 259);
+ 	b67_phy_ax_tbl_unlock(wl);
+ 	b67_phy_ax_tbl_lock(wl);
+-	b67_axtab_write_bulk_locked(wl, 0x71, 0x000, 32, 64, d->tab_71);
++	b67_axtab_write_bulk_locked(wl, 0x71, 0x000, 32, 64,
++				    b ? b->shift : d->tab_71);
+ 	b67_phy_ax_gap(t, 159, 146, 129, 130);
+ 	b67_phy_ax_tbl_unlock(wl);
+ 	b67_phy_read(wl, 0x0646);

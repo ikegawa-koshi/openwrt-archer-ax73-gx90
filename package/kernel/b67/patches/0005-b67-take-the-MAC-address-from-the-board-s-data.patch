@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Dec 2026 17:31:55 +0100
+Subject: [PATCH 5/5] b67: take the MAC address from the board's data
+
+The address was 02:00:00:00:00:0x, the same on all routers. The vendor's NVRAM
+of the board has a macaddr, take it if there is one.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+ b67-next/main.c | 111 ++++++++++++++++++++++++++++++++----------------
+ b67-next/main.h |   1 +
+ 2 files changed, 75 insertions(+), 37 deletions(-)
+
+diff --git a/b67-next/main.c b/b67-next/main.c
+index 4f4850f..b973c23 100644
+--- a/b67-next/main.c
++++ b/b67-next/main.c
+@@ -8383,9 +8383,10 @@ static int b67_probe(struct bcmn_device *core)
+ 	wl->noise_idx = -1;
+ 	wl->power = INT_MAX;
+ 	wl->rts_thresh = B67_RTS_THRESH_OFF;
+-	/* Locally administered, one for each bus */
++	/* Locally administered, one for each bus, or that of the board's data */
+ 	wl->addr[0] = 0x02;
+ 	wl->addr[ETH_ALEN - 1] = core->bus->num;
++	b67_board_addr(wl);
+ 
+ 	/*
+ 	 * Not bound to a CPU, so that the scheduler runs it on one that is free,
+@@ -11295,25 +11296,31 @@ void b67_unprepare(struct b67_wl *wl)
+ 	b67_release_all_fw(wl);
+ }
+ 
+-/*
+- * A parameter of the board's data: its @n numbers, separated by commas, in the
+- * line "name=..." of @text, which ends in a 0. More of them are not an error.
+- */
+-static bool b67_board_param(const char *text, const char *name, int *val,
+-			    unsigned int n)
++/* The value in the line "name=value" of the board's data, which end in a 0 */
++static const char *b67_board_value(const char *text, const char *name)
+ {
+ 	size_t len = strlen(name);
+ 	const char *p = text;
+-	unsigned int i;
+-	char *end;
+ 
+ 	while (strncmp(p, name, len) || p[len] != '=') {
+ 		p = strchr(p, '\n');
+ 		if (!p)
+-			return false;
++			return NULL;
+ 		p++;
+ 	}
+-	p += len + 1;
++	return p + len + 1;
++}
++
++/* A parameter's @n numbers, separated by commas. More are not an error. */
++static bool b67_board_param(const char *text, const char *name, int *val,
++			    unsigned int n)
++{
++	const char *p = b67_board_value(text, name);
++	unsigned int i;
++	char *end;
++
++	if (!p)
++		return false;
+ 	for (i = 0; i < n; i++) {
+ 		if (i && *p++ != ',')
+ 			return false;
+@@ -11403,51 +11410,81 @@ static bool b67_board_parse(const char *text, struct b67_board *b)
+ }
+ 
+ /*
+- * The board's data of the 2.4 GHz power control: b67/<compatible>-2g.txt, lines
+- * of the vendor's NVRAM without the number of the radio. Without them the
+- * tables of the driver are in force, those of an ASUS RT-AX55: on another board
+- * the power control would read a wrong power and drive the amplifier too hard.
+- * So no transmission without the file on any other board.
++ * The board's data of the radio at 2.4 or 5 GHz: b67/<compatible>-2g.txt or
++ * -5g.txt, lines of the vendor's NVRAM without the number of the radio. The
++ * caller frees the text, which ends in a 0.
+  */
+-static int b67_request_board(struct b67_wl *wl)
++static char *b67_board_text(struct b67_wl *wl, bool is_2g)
+ {
+-	struct device *dev = &wl->core->dev;
+-	struct b67_board *b = &wl->board;
+ 	const struct firmware *blob;
+ 	const char *machine;
+ 	char name[80];
+ 	char *text;
+ 	int err;
+ 
+-	b->valid = false;
+ 	err = of_property_read_string(of_root, "compatible", &machine);
+-	if (!err && b67_band_2g(wl)) {
+-		snprintf(name, sizeof(name), "b67/%s-2g.txt", machine);
+-		err = firmware_request_nowarn(&blob, name, dev);
+-	} else {
+-		err = -ENOENT;	/* TODO: the 5 GHz radio */
+-	}
+-	if (err) {
++	if (err)
++		return ERR_PTR(err);
++	snprintf(name, sizeof(name), "b67/%s-%cg.txt", machine,
++		 is_2g ? '2' : '5');
++	err = firmware_request_nowarn(&blob, name, &wl->core->dev);
++	if (err)
++		return ERR_PTR(err);
++	text = kmemdup_nul(blob->data, blob->size, GFP_KERNEL);
++	release_firmware(blob);
++	return text ?: ERR_PTR(-ENOMEM);
++}
++
++/*
++ * The data of the 2.4 GHz power control. Without them the tables of the driver
++ * are in force, those of an ASUS RT-AX55: on another board the power control
++ * would read a wrong power and drive the amplifier too hard. So no
++ * transmission without them on any other board.
++ */
++static int b67_request_board(struct b67_wl *wl)
++{
++	struct device *dev = &wl->core->dev;
++	bool is_2g = b67_band_2g(wl);
++	char *text;
++	int err = 0;
++
++	wl->board.valid = false;
++	/* TODO: the power control at 5 GHz */
++	text = is_2g ? b67_board_text(wl, is_2g) : ERR_PTR(-ENOENT);
++	if (IS_ERR(text)) {
+ 		if (!b67_tx_enabled() || of_machine_is_compatible("asus,rt-ax55"))
+ 			return 0;
+ 		dev_err(dev, "no power control data of this board for %s GHz: no transmission\n",
+-			b67_band_2g(wl) ? "2.4" : "5");
+-		return err;
++			is_2g ? "2.4" : "5");
++		return PTR_ERR(text);
+ 	}
+-
+-	text = kmemdup_nul(blob->data, blob->size, GFP_KERNEL);
+-	release_firmware(blob);
+-	if (!text)
+-		return -ENOMEM;
+-	if (!b67_board_parse(text, b)) {
+-		dev_err(dev, "%s: not the data of a board that b67 can drive\n",
+-			name);
++	if (!b67_board_parse(text, &wl->board)) {
++		dev_err(dev, "the power control data are not of a board that b67 can drive\n");
+ 		err = -EINVAL;
+ 	}
+ 	kfree(text);
+ 	return err;
+ }
+ 
++/* The MAC address in the board's data, if there is one */
++void b67_board_addr(struct b67_wl *wl)
++{
++	unsigned int bus = wl->core->bus->num;
++	const char *p;
++	u8 addr[ETH_ALEN];
++	char *text;
++
++	if (bus >= ARRAY_SIZE(wl->chip->chanspec))
++		return;
++	text = b67_board_text(wl, b67_chanspec_2g(wl->chip->chanspec[bus]));
++	if (IS_ERR(text))
++		return;
++	p = b67_board_value(text, "macaddr");
++	if (p && mac_pton(p, addr) && is_valid_ether_addr(addr))
++		ether_addr_copy(wl->addr, addr);
++	kfree(text);
++}
++
+ /* The chanspec, the firmware and the DMA memory an up needs */
+ int b67_prepare(struct b67_wl *wl)
+ {
+diff --git a/b67-next/main.h b/b67-next/main.h
+index 70982ce..82907c0 100644
+--- a/b67-next/main.h
++++ b/b67-next/main.h
+@@ -94,6 +94,7 @@ extern bool b67_modparam_ax_bcnprot;
+ extern bool b67_modparam_ax_staps;
+ 
+ const struct b67_chip *b67_chip_find(struct bcmn_device *core);
++void b67_board_addr(struct b67_wl *wl);
+ int b67_prepare(struct b67_wl *wl);
+ void b67_unprepare(struct b67_wl *wl);
+ int b67_up(struct b67_wl *wl);

@@ -16,6 +16,7 @@ cd "$(dirname "$0")/.."
 
 NETGEAR=https://www.downloads.netgear.com/files/GDC/RAXE500
 TPLINK=https://static.tp-link.com/upload
+ASUS=https://dlcdnets.asus.com/pub/ASUS/wireless
 DOWNLOADS=dl/vendor
 
 usage() {
@@ -50,10 +51,15 @@ router="$1"
 
 case "$router" in
 ax73)
-	if ! have archer-ax73-v1-cferam.000 || ! have archer-ax73-v1.txt; then
+	if ! have archer-ax73-v1-cferam.000 || ! have archer-ax73-v1.txt ||
+	   ! have archer-ax73-v1-2g.txt; then
 		file="$(download $TPLINK/firmware/2024/202407/20240702 \
 			"Archer AX73_V1_240407.zip")"
 		extract --ax73 "$file"
+	fi
+	if ! have ucode_mu130.fw || ! have ucode_mu130_1.fw; then
+		file="$(download $ASUS/RT-AX55 FW_RT_AX55_300438653244.zip)"
+		extract --rt-ax55 "$file"
 	fi
 	;;
 gx90)

@@ -6,11 +6,13 @@
 These files are proprietary and not in this repository (tplink-bca/FIRMWARE.md).
 
   --ax73 FILE     TP-Link Archer AX73 v1 firmware, the .zip or the .bin in it:
-                  cferam.000, and the board data of the 5 GHz radio
+                  cferam.000, and the board data of both radios
   --gx90 FILE     TP-Link Archer GX90 v1 firmware, the .zip or the .bin in it:
                   the board data of the second 5 GHz radio
   --raxe500 FILE  Netgear RAXE500 firmware V1.2.14.114, the .zip or the .chk in
                   it: the firmware of the BCM43684
+  --rt-ax55 FILE  ASUS RT-AX55 firmware 3.0.0.4.386_53244, the .zip or the .w in
+                  it: the microcode of the 2.4 GHz radio of the AX73
   --be900v2-gpl FILE
                   TP-Link Archer BE900 v2 GPL code, the .tar.gz ("-" reads it
                   from the standard input) or the directory it was unpacked to:
@@ -37,6 +39,8 @@ RADIO = "package/firmware/bcm43684-firmware/files/brcmfmac43684-pcie"
 FIRMWARE = RADIO + ".bin"
 AX73_NVRAM = RADIO + ".tplink,archer-ax73-v1.txt"
 GX90_NVRAM = RADIO + ".tplink,archer-gx90-v1.txt"
+B67 = "package/firmware/b67-firmware/files/"
+AX73_NVRAM_2G = B67 + "tplink,archer-ax73-v1-2g.txt"
 PHY = "package/firmware/bcm5499x-firmware/files/bcm5499x-b0.bin"
 AX73_CFERAM = "dl/tplink-archer-ax73-v1-cferam.000"
 
@@ -145,16 +149,77 @@ def nvram(text, path):
                    if line.startswith(prefix) and "=" in line).encode()
 
 
+def elf_objects(image):
+    """Bytes of the data objects of a little endian 32-bit ELF object file."""
+    if image[:6] != b"\x7fELF\x01\x01":
+        raise SystemExit("the wl driver is not a 32-bit ELF file")
+    shoff, = struct.unpack_from("<I", image, 0x20)
+    shentsize, shnum = struct.unpack_from("<HH", image, 0x2e)
+    sections = [struct.unpack_from("<10I", image, shoff + i * shentsize) for i in range(shnum)]
+    objects = {}
+    for section in sections:
+        if section[1] != 2:             # SHT_SYMTAB
+            continue
+        names = sections[section[6]][4]
+        for o in range(section[4], section[4] + section[5], 16):
+            name, value, size, info, _, shndx = struct.unpack_from("<IIIBBH", image, o)
+            if info & 15 != 1 or not size or not 0 < shndx < shnum or sections[shndx][1] == 8:
+                continue
+            start = names + name
+            key = image[start:image.index(b"\0", start)].decode("latin1")
+            data = sections[shndx][4] + value
+            objects[key] = image[data:data + size]
+    return objects
+
+
+def b67_files(wl):
+    """The files of the b67 driver, from the vendor's wl driver.
+
+    A file has a header: "u" or "i", 1, two zero bytes and a big endian size. "u"
+    is microcode, the words of the object turned to big endian, and the size is in
+    bytes. "i" is a list of register writes, and the size is their number: a big
+    endian 16-bit offset, with bit 15 set for a 32-bit value, and the value.
+    """
+    objects = elf_objects(wl)
+    names = {"vasip_11ax_2x2_pmw": "I", "vasip_11ax_2x2_dmw": "I", "smc1": "H"}
+    # The BCM6750 has the minor revision 0 of the 802.11 core, the BCM6755 has 1
+    for minor in ("", "_1"):
+        names.update({f"{name}130{minor}": "I" for name in ("ucode_mu", "ucodex_mu")})
+        names.update({f"ax51{name}130{minor}": None
+                      for name in ("initvals", "initvalsx", "bsinitvals")})
+    files = {}
+    for name, word in names.items():
+        data = objects.get("d11" + name, objects.get(name, b""))
+        if word is None and len(data) < 8:
+            data = objects.get("d11" + name.removesuffix("_1"), b"")
+        if not data:
+            raise SystemExit(f"no {name} in the wl driver")
+        if word:
+            n = len(data) // struct.calcsize(word)
+            files[name] = struct.pack(">cBxxI", b"u", 1, len(data)) + \
+                struct.pack(f">{n}{word}", *struct.unpack(f"<{n}{word}", data))
+            continue
+        out = []
+        for offset, width, value in struct.iter_unpack("<HHI", data):
+            if offset == 0xffff:
+                break
+            out.append(struct.pack(">HI", offset | 0x8000, value) if width == 4 else
+                       struct.pack(">HH", offset, value))
+        files[name] = struct.pack(">cBxxI", b"i", 1, len(out)) + b"".join(out)
+    return files
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ax73", metavar="FILE")
     parser.add_argument("--gx90", metavar="FILE")
     parser.add_argument("--raxe500", metavar="FILE")
+    parser.add_argument("--rt-ax55", metavar="FILE")
     parser.add_argument("--be900v2-gpl", metavar="FILE", type=Path)
     parser.add_argument("--out", metavar="DIR", type=Path, default=TOP, help="the OpenWrt tree")
     args = parser.parse_args()
-    if not (args.ax73 or args.gx90 or args.raxe500 or args.be900v2_gpl):
+    if not (args.ax73 or args.gx90 or args.raxe500 or args.rt_ax55 or args.be900v2_gpl):
         parser.error("nothing to do")
 
     out = {}
@@ -166,6 +231,7 @@ def main():
         out[AX73_CFERAM] = cferam[0]
         setting = from_squashfs(ubi_volume(d, 0), "etc/wlan/kernel_nvram.setting")
         out[AX73_NVRAM] = nvram(setting, "pci/1/1")
+        out[AX73_NVRAM_2G] = nvram(setting, "sb/0")
     if args.gx90:
         d = load(args.gx90, ".bin")
         setting = from_squashfs(ubi_volume(d, 0), "etc/wlan/kernel_nvram.setting")
@@ -180,6 +246,12 @@ def main():
         if start < 0:
             raise SystemExit(f"{args.raxe500}: no squashfs in it")
         out[FIRMWARE] = from_squashfs(d[start:], "etc/wlan/dhd/43684b0/rtecdc.bin")
+
+    if args.rt_ax55:
+        d = load(args.rt_ax55, ".w")
+        wl = from_squashfs(ubi_volume(d, 0), "lib/modules/4.1.52/extra/wl.ko")
+        for name, data in b67_files(wl).items():
+            out[f"{B67}{name}.fw"] = data
 
     known = dict(line.split()[::-1] for line in
                  (TOP / "tplink-bca/firmware.sha256").read_text().splitlines()

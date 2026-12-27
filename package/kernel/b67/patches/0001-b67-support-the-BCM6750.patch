@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Dec 2026 17:24:51 +0100
+Subject: [PATCH 1/5] b67: support the BCM6750
+
+The WLAN block of the BCM6750, with the 2.4 GHz radio only, has the chip ID and
+the core revision of the one in the BCM6755. The minor revision of the 802.11
+core is 0 instead of 1, and there are microcode and initvals of its own for it.
+
+Tell the two apart by the minor revision, which is in the I/O status register of
+the core's wrapper, and take the node of the BCM6750 in the device tree.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+ b67-next/b67.h           |  3 +++
+ b67-next/main.c          | 46 +++++++++++++++++++++++++++-------------
+ bcma-next/host_soc_bca.c |  4 ++++
+ 3 files changed, 38 insertions(+), 15 deletions(-)
+
+diff --git a/b67-next/b67.h b/b67-next/b67.h
+index 83fa7ae..fee6220 100644
+--- a/b67-next/b67.h
++++ b/b67-next/b67.h
+@@ -360,6 +360,9 @@ enum {
+ /* In the status word: the AC's parameters are new */
+ #define B67_QOSPARAM_STATUS_UPDATED	0x0100
+ 
++/* The minor revision of the 802.11 core, in the I/O status of its wrapper */
++#define B67_IOST_CORE_MINOR		0x000F0000
++
+ /* The firmware files, in the order they are requested */
+ enum b67_fw_file {
+ 	B67_FW_UCODE,
+diff --git a/b67-next/main.c b/b67-next/main.c
+index d308cbe..c2bebfb 100644
+--- a/b67-next/main.c
++++ b/b67-next/main.c
+@@ -62,10 +62,15 @@
+ #include "tables_phy_ax.h"
+ #include "txrec.h"
+ 
++MODULE_FIRMWARE("b67/ucode_mu130.fw");
+ MODULE_FIRMWARE("b67/ucode_mu130_1.fw");
++MODULE_FIRMWARE("b67/ucodex_mu130.fw");
+ MODULE_FIRMWARE("b67/ucodex_mu130_1.fw");
++MODULE_FIRMWARE("b67/ax51initvals130.fw");
+ MODULE_FIRMWARE("b67/ax51initvals130_1.fw");
++MODULE_FIRMWARE("b67/ax51initvalsx130.fw");
+ MODULE_FIRMWARE("b67/ax51initvalsx130_1.fw");
++MODULE_FIRMWARE("b67/ax51bsinitvals130.fw");
+ MODULE_FIRMWARE("b67/ax51bsinitvals130_1.fw");
+ MODULE_FIRMWARE("b67/vasip_11ax_2x2_pmw.fw");
+ MODULE_FIRMWARE("b67/vasip_11ax_2x2_dmw.fw");
+@@ -8299,8 +8304,10 @@ static int b67_probe(struct bcmn_device *core)
+ 		 bcmn_aread32(core, BCMN_RESET_CTL));
+ 	chip = b67_chip_find(core);
+ 	if (!chip) {
+-		dev_info(&core->dev, "no firmware known for chip %u core rev %u\n",
+-			 core->bus->chipinfo.id, core->id.rev);
++		dev_info(&core->dev, "no firmware known for chip %u core rev %u.%d\n",
++			 core->bus->chipinfo.id, core->id.rev,
++			 FIELD_GET(B67_IOST_CORE_MINOR,
++				   bcmn_aread32(core, BCMN_IOST)));
+ 		return -EOPNOTSUPP;
+ 	}
+ 	if (!core->wrap2) {
+@@ -8730,20 +8737,24 @@ MODULE_PARM_DESC(ax_chanspec,
+ #define B67_PHY_AX_UNK_0645		0x0645
+ #define B67_PHY_AX_UNK_0845		0x0845
+ 
++#define B67_CHIP_AX51(minor, suffix)						\
++	.chip_id	= BCMN_CHIP_ID_BCM63178,				\
++	.core_rev	= 130,							\
++	.core_minor	= minor,						\
++	.ucode		= "ucode_mu130" suffix,					\
++	.ucodex		= "ucodex_mu130" suffix,				\
++	.initvals	= "ax51initvals130" suffix,				\
++	.initvalsx	= "ax51initvalsx130" suffix,				\
++	.bsinitvals	= "ax51bsinitvals130" suffix,				\
++	.vasip_prog	= "vasip_11ax_2x2_pmw",					\
++	.vasip_data	= "vasip_11ax_2x2_dmw",					\
++	.smc		= "smc1",						\
++	.chanspec	= { 0x1006, 0xd024 }	/* 6/20, 36/20 */
++
+ static const struct b67_chip b67_chips[] = {
+ 	{
+-		.chip_id	= BCMN_CHIP_ID_BCM63178,	/* BCM6755 */
+-		.core_rev	= 130,
+-		.core_minor	= 1,
+-		.ucode		= "ucode_mu130_1",
+-		.ucodex		= "ucodex_mu130_1",
+-		.initvals	= "ax51initvals130_1",
+-		.initvalsx	= "ax51initvalsx130_1",
+-		.bsinitvals	= "ax51bsinitvals130_1",
+-		.vasip_prog	= "vasip_11ax_2x2_pmw",
+-		.vasip_data	= "vasip_11ax_2x2_dmw",
+-		.smc		= "smc1",
+-		.chanspec	= { 0x1006, 0xd024 },	/* 6/20, 36/20 */
++		/* BCM6755 */
++		B67_CHIP_AX51(1, "_1"),
+ 		/*
+ 		 * TODO: the most that the hardware takes. Two, as the stock
+ 		 * driver had on the air, is the most that is known; the queues
+@@ -8752,18 +8763,23 @@ static const struct b67_chip b67_chips[] = {
+ 		 * at 20 and 160 MHz, and 128 stations of DL OFDMA.
+ 		 */
+ 		.max_dl_users	= 2,
++	}, {
++		/* BCM6750 */
++		B67_CHIP_AX51(0, ""),
++		.max_dl_users	= 2,
+ 	},
+ };
+ 
+ const struct b67_chip *b67_chip_find(struct bcmn_device *core)
+ {
++	u8 minor = FIELD_GET(B67_IOST_CORE_MINOR, bcmn_aread32(core, BCMN_IOST));
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(b67_chips); i++) {
+ 		const struct b67_chip *n = &b67_chips[i];
+ 
+ 		if (n->chip_id == core->bus->chipinfo.id &&
+-		    n->core_rev == core->id.rev)
++		    n->core_rev == core->id.rev && n->core_minor == minor)
+ 			return n;
+ 	}
+ 	return NULL;
+diff --git a/bcma-next/host_soc_bca.c b/bcma-next/host_soc_bca.c
+index e4fe56b..974a0db 100644
+--- a/bcma-next/host_soc_bca.c
++++ b/bcma-next/host_soc_bca.c
+@@ -331,6 +331,10 @@ static const struct bcmn_host_soc_bca_data bcmn_host_soc_bca_bcm47622 = {
+ };
+ 
+ static const struct of_device_id bcmn_host_soc_bca_of_match[] = {
++	{
++		.compatible = "brcm,bcm6750-wlan-bus-axi",
++		.data = &bcmn_host_soc_bca_bcm47622,
++	},
+ 	{
+ 		.compatible = "brcm,bcm6755-wlan-bus-axi",
+ 		.data = &bcmn_host_soc_bca_bcm47622,

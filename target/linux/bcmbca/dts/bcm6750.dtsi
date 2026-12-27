@@ -2,7 +2,7 @@
 /*
  * Broadcom BCM6750 (BCM63178 family): the blocks that bcm63178.dtsi does not
  * describe yet. Power controller, Ethernet (SYSTEMPORT, SF2 switch, MDIO and
- * PHYs), PCIe, USB and the restart of the chip.
+ * PHYs), PCIe, USB, the 2.4 GHz radio and the restart of the chip.
  *
  * Addresses and interrupts come from 63178_map_part.h, 63178_intr.h and
  * 963178.dts in the GPL release of the Archer AX73 v1.
@@ -251,6 +251,17 @@
 		msi-controller;
 		msi-parent = <&pcie0>;
 		power-domains = <&pmb BCM_PMB_PCIE0>;
+		status = "disabled";
+	};
+
+	/* The 2.4 GHz radio (802.11ax, two antennas), for the b67 driver */
+	wlan0: axi@84000000 {
+		compatible = "brcm,bcm6750-wlan-bus-axi";
+		reg = <0x84000000 0x1000000>;
+		interrupts = <GIC_SPI 46 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 45 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "d11mac", "m2mdma";
+		power-domains = <&pmb BCM_PMB_WLAN0>;
 		status = "disabled";
 	};
 };

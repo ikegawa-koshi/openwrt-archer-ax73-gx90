@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Dec 2026 17:29:15 +0100
+Subject: [PATCH 4/5] b67: take a power level as that of both cores together
+
+mac80211's level is the least of the user's and of the regulatory domain's, and
+those are of all antennas together, as other drivers take them. b67 made it the
+target of each of the two cores, so it sent 3 dB more than allowed.
+
+With 10 dBm set, the detectors of both cores read 10 dBm on an Archer AX73.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+ b67-next/phy_ax.c | 12 ++++++++----
+ b67-next/phy_ax.h |  4 +++-
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/b67-next/phy_ax.c b/b67-next/phy_ax.c
+index 5cb4ddb..6db6354 100644
+--- a/b67-next/phy_ax.c
++++ b/b67-next/phy_ax.c
+@@ -5496,7 +5496,8 @@ const struct b67_phy_ax_chanspec *b67_phy_ax_find(u16 chanspec)
+  **************************************************/
+ 
+ /* The least target, in 0.25 dBm (mac/tx.md 11.1.3 rule 1, 11.1.9 Q2) */
+-#define B67_PHY_AX_POWER_TARGET_MIN	(4 * B67_PHY_AX_POWER_FLOOR)
++#define B67_PHY_AX_POWER_TARGET_MIN	\
++	(4 * (B67_PHY_AX_POWER_FLOOR - B67_PHY_AX_POWER_BOTH))
+ 
+ /* The target of a chanspec's init or switch, in 0.25 dBm */
+ static int b67_phy_ax_power_base(const struct b67_phy_ax_chanspec *cs)
+@@ -5508,13 +5509,16 @@ static int b67_phy_ax_power_base(const struct b67_phy_ax_chanspec *cs)
+  * Of mac80211's level in dBm, the least of the user's and the channel's
+  * (mac/tx.md 11.1.7). At or above the chanspec's target, the tables of the
+  * channel set stay: stock writes them again then, as at "auto", and its
+- * power is never exceeded (rule 1, 11.1.9 Q6).
++ * power is never exceeded (rule 1, 11.1.9 Q6). The level is the power of both
++ * cores together, as the limits of the regulatory domain are, the target and
++ * the setting are those of one core.
+  */
+ static void b67_phy_ax_power_of(struct b67_phy_ax_power *p,
+ 				const struct b67_phy_ax_chanspec *cs, int limit)
+ {
+ 	p->base = b67_phy_ax_power_base(cs);
+-	p->setting = 4 * clamp(limit, 0, 64);
++	p->setting = 4 * (clamp(limit, B67_PHY_AX_POWER_BOTH, 64) -
++			  B67_PHY_AX_POWER_BOTH);
+ 	p->limited = p->setting < p->base;
+ 	p->target = p->base;
+ 	if (p->limited)
+@@ -6219,7 +6223,7 @@ int b67_phy_ax_power_dbm(u16 chanspec, int limit, int *dbm)
+ 
+ 	if (b67_phy_ax_power_at(&p, chanspec, limit))
+ 		return -EINVAL;
+-	*dbm = (p.limited ? p.setting : p.base) / 4;
++	*dbm = (p.limited ? p.setting : p.base) / 4 + B67_PHY_AX_POWER_BOTH;
+ 	return 0;
+ }
+ 
+diff --git a/b67-next/phy_ax.h b/b67-next/phy_ax.h
+index 8fed1e6..333ac69 100644
+--- a/b67-next/phy_ax.h
++++ b/b67-next/phy_ax.h
+@@ -277,8 +277,10 @@ int b67_phy_ax_power_mcs(u16 chanspec, unsigned int bw, unsigned int mcs,
+ 			 int limit, u8 cores);
+ bool b67_phy_ax_power_changes(struct b67_wl *wl, u16 chanspec, int limit);
+ int b67_phy_ax_power_set(struct b67_wl *wl, u16 chanspec, int limit);
++/* Two cores send twice the power of one: in dB */
++#define B67_PHY_AX_POWER_BOTH		3
+ /* The level of the least TX power target, in dBm (mac/tx.md 11.1.3 rule 1) */
+-#define B67_PHY_AX_POWER_FLOOR		10
++#define B67_PHY_AX_POWER_FLOOR		(10 + B67_PHY_AX_POWER_BOTH)
+ int b67_phy_ax_power_dbm(u16 chanspec, int limit, int *dbm);
+ int b67_phy_ax_power_target(u16 chanspec, int limit, int *qdbm);
+ bool b67_phy_ax_power_staged(struct b67_wl *wl, u16 chanspec, int limit);

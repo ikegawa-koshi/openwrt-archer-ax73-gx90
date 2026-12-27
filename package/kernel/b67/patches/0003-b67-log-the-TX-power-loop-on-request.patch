@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Dec 2026 17:24:51 +0100
+Subject: [PATCH 3/5] b67: log the TX power loop on request
+
+For tests on a new board: the gain index and the measured power of each core,
+every ax_power_log milliseconds.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+ b67-next/b67.h  |  1 +
+ b67-next/main.c | 42 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+)
+
+diff --git a/b67-next/b67.h b/b67-next/b67.h
+index 757d579..55a493b 100644
+--- a/b67-next/b67.h
++++ b/b67-next/b67.h
+@@ -1485,6 +1485,7 @@ struct b67_wl {
+ 	int power;			/* Its limit in dBm, INT_MAX if none */
+ 	/* While a level below the least target waits for the loop's index */
+ 	struct delayed_work power_work;
++	struct delayed_work power_log_work;	/* ax_power_log */
+ 	unsigned int power_polls;	/* Reads left, 0 if none waits */
+ 	/* The level of the stations' records at a visit's start, in dBm */
+ 	int visit_power;
+diff --git a/b67-next/main.c b/b67-next/main.c
+index 3bce359..4f4850f 100644
+--- a/b67-next/main.c
++++ b/b67-next/main.c
+@@ -2600,6 +2600,42 @@ out:
+ 			power, err);
+ }
+ 
++static uint modparam_ax_power_log;
++module_param_named(ax_power_log, modparam_ax_power_log, uint, 0644);
++MODULE_PARM_DESC(ax_power_log,
++		 "802.11ax: log the TX power loop every this many ms while the core is up: each core's gain index and the power that its detector reads (default 0, off)");
++
++static void b67_power_log_work(struct work_struct *work)
++{
++	struct b67_wl *wl = container_of(to_delayed_work(work), struct b67_wl,
++					 power_log_work);
++	u16 loop[B67_PHY_AX_CORES] = { };
++	bool ok = false;
++
++	mutex_lock(&wl->mutex);
++	if (!wl->up) {
++		mutex_unlock(&wl->mutex);
++		return;
++	}
++	if (wl->tuned && !wl->visit && !b67_mac_suspend(wl)) {
++		b67_phy_ax_power_loop(wl, loop);
++		b67_mac_resume(wl);
++		ok = true;
++	}
++	mutex_unlock(&wl->mutex);
++	if (ok)
++		dev_info(&wl->core->dev, "power loop: index %d %d, power %d %d (0.25 dBm), valid %d %d\n",
++			 FIELD_GET(B67_PHY_AX_TPC_EST_INDEX, loop[0]),
++			 FIELD_GET(B67_PHY_AX_TPC_EST_INDEX, loop[1]),
++			 FIELD_GET(B67_PHY_AX_TPC_EST_POWER, loop[0]),
++			 FIELD_GET(B67_PHY_AX_TPC_EST_POWER, loop[1]),
++			 FIELD_GET(B67_PHY_AX_TPC_EST_VALID, loop[0]),
++			 FIELD_GET(B67_PHY_AX_TPC_EST_VALID, loop[1]));
++	if (modparam_ax_power_log)
++		ieee80211_queue_delayed_work(wl->hw, &wl->power_log_work,
++					     msecs_to_jiffies(modparam_ax_power_log));
++}
++
+ /*
+  * A BSS has another color: for the stations with HE, with the mutex held. As
+  * the stock driver's handler of count 1, the same under MU load as in SU
+@@ -6029,6 +6065,7 @@ static void b67_stop(struct b67_wl *wl)
+ 	cancel_work_sync(&wl->ap.ul.work);
+ 	cancel_work_sync(&wl->mgd.ps.work);
+ 	cancel_delayed_work_sync(&wl->power_work);
++	cancel_delayed_work_sync(&wl->power_log_work);
+ 	b67_pull_stop(wl);
+ 	mutex_lock(&wl->mutex);
+ 	b67_ofdma_reset(wl);
+@@ -8333,6 +8370,7 @@ static int b67_probe(struct bcmn_device *core)
+ 	INIT_WORK(&wl->ap.ofdma.work, b67_ofdma_work);
+ 	INIT_WORK(&wl->ap.ul.work, b67_ul_work);
+ 	INIT_DELAYED_WORK(&wl->power_work, b67_power_work);
++	INIT_DELAYED_WORK(&wl->power_log_work, b67_power_log_work);
+ 	INIT_DELAYED_WORK(&wl->survey_work, b67_survey_work);
+ 	INIT_DELAYED_WORK(&wl->noise_work, b67_noise_work);
+ 	INIT_WORK(&wl->jobs_work, b67_jobs_work);
+@@ -10805,6 +10843,10 @@ static int __b67_up(struct b67_wl *wl)
+ 		mutex_unlock(&wl->mutex);
+ 		ieee80211_queue_delayed_work(wl->hw, &wl->survey_work,
+ 					     B67_SURVEY_PERIOD);
++		if (modparam_ax_power_log)
++			ieee80211_queue_delayed_work(wl->hw,
++						     &wl->power_log_work,
++						     msecs_to_jiffies(modparam_ax_power_log));
+ 		b67_phy_ax_watch_start(wl);
+ 		b67_radar_update(wl);
+ 		b67_tx_open(wl);
