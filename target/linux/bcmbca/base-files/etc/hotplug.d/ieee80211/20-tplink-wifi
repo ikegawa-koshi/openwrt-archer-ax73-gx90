@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The Enable button of LuCI makes an open network of a default network that was
+# never set up. Ask for WPA2 there: without a key it does not start.
+
+[ "$ACTION" = "add" ] || exit 0
+case "$(cat /tmp/sysinfo/board_name)" in
+tplink,*) ;;
+*) exit 0 ;;
+esac
+
+changed=
+for s in $(uci -q show wireless | sed -n "s/^wireless\.\(default_radio[0-9]*\)=wifi-iface$/\1/p"); do
+	[ "$(uci -q get "wireless.$s.disabled")" = 1 ] || continue
+	[ "$(uci -q get "wireless.$s.encryption")" = none ] || continue
+	[ -z "$(uci -q get "wireless.$s.key")" ] || continue
+	uci -q set "wireless.$s.encryption=psk2"
+	changed=1
+done
+[ -n "$changed" ] && uci -q commit wireless
+exit 0

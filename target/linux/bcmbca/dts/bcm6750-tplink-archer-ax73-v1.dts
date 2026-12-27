@@ -94,6 +94,8 @@
 		reg = <16>;
 		label = "usb";
 		active-low;
+		linux,default-trigger = "usbport";
+		trigger-sources = <&ehci_port1>, <&ohci_port1>, <&xhci_port1>;
 	};
 
 	led@12 {

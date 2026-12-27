@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Put the MAC address and the factory's calibration of this unit into the board
+# data (NVRAM) of the BCM43684. After mount_root, so that the file lands in the
+# overlay; brcmfmac reads it later, once the init script fwload-pending has given
+# it the firmware.
+
+tplink_wifi_nvram() {
+	local board="$(board_name)" file mac model radio offset tmp=/tmp/tplink-wifi
+
+	case "$board" in
+	tplink,archer-ax73-v1)
+		model=5400 radio=0 offset=3
+		;;
+	*)
+		return 0
+		;;
+	esac
+
+	file="/lib/firmware/brcm/brcmfmac43684-pcie.$board.txt"
+	[ -f "$file" ] || return 0
+	mac="$(tplink_base_mac)" || return 0
+	{
+		echo "macaddr=$(macaddr_add "$mac" $offset)"
+		tplink_radio_cal $model $radio || \
+			echo "tplink-wifi: no calibration of this unit" > /dev/kmsg
+	} > $tmp.values
+	# Only values of keys that are there already
+	awk -F= 'NR == FNR { v[$1] = $0; next } { print $1 in v ? v[$1] : $0 }' \
+		$tmp.values "$file" > $tmp.txt
+	[ -s $tmp.txt ] && { cmp -s $tmp.txt "$file" || cp $tmp.txt "$file"; }
+	rm -f $tmp.values $tmp.txt
+}
+
+tplink_wifi() {
+	[ -e /lib/functions/tplink-bca.sh ] || return 0
+	(
+		. /lib/functions.sh
+		. /lib/functions/system.sh
+		. /lib/functions/tplink-bca.sh
+		tplink_wifi_nvram
+	)
+}
+
+boot_hook_add preinit_main tplink_wifi
+boot_hook_add initramfs tplink_wifi
