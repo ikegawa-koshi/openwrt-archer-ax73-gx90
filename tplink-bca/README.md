@@ -1,5 +1,8 @@
 # TP-Link Archer AX73 v1 and Archer GX90 v1 - experimental OpenWrt
 
+> **Experimental, for testing only.** Not everything works yet and it is not stable. It still needs a lot of debugging,
+> testing and patches. For now it is not recommended as your daily or main router.
+
 OpenWrt for two TP-Link routers with Broadcom BCA chips:
 
 - **Archer AX73 v1** (AX5400): BCM6750, a BCM63178 with three Cortex-A7 cores
@@ -8,8 +11,8 @@ OpenWrt for two TP-Link routers with Broadcom BCA chips:
 It is OpenWrt's pull request [#27323](https://github.com/openwrt/openwrt/pull/27323) by Ho Jie Feng, which adds the
 target `bcmbca`, at `de7a46674a`, with the two routers on top. Linux is 6.18.67.
 
-**This is for people who want to help or to port another router, not for daily use.** It was tested on one Archer AX73
-v1 and one Archer GX90 v1. You need a serial console to install it, and you should be able to recover the router
+It is for people who want to help or to port another router. It was tested on one Archer AX73 v1 and one Archer GX90 v1,
+for hours and not for weeks. You need a serial console to install it, and you should be able to recover the router
 without this page. There are only sources here: no images and no vendor files ([FIRMWARE.md](FIRMWARE.md)).
 
 Report problems here, not to OpenWrt.
@@ -26,7 +29,7 @@ Report problems here, not to OpenWrt.
 | NAT with hardware flow offloading | 940 Mb/s both ways, a quarter of one core | 940 Mb/s both ways, a quarter of one core |
 | Flash | yes, OpenWrt in the first bank | read only, OpenWrt starts from RAM |
 | 5 GHz, BCM43684 | access point: 912 Mb/s to a client, 906 Mb/s from it (80 MHz) | access point, only channel 100 and up: 1480 Mb/s to a client, 1444 Mb/s from it (160 MHz), 1077 and 954 Mb/s at 80 MHz |
-| 2.4 GHz, in the BCM6750 | no | no |
+| 2.4 GHz, in the main chip | no | no |
 | Second 5 GHz radio, in the BCM6755 | - | no |
 | USB | the controllers start | yes: USB 3.0 at 303 MB/s, USB 2.0 at 36 MB/s |
 | LEDs | yes | no |
@@ -42,33 +45,27 @@ The access points were tried with one client (an Archer AX6000) next to them, fo
 channel 36 at 80 MHz, the GX90 on channel 100. WPA3 and many clients were not tried on these routers, nor were 160 MHz
 and radar detection on the AX73.
 
-**Channels of the GX90:** a filter on the board keeps channels 36 to 64 out of this radio, they belong to the second
+**Channels of the GX90:** a filter on the board keeps the lower channels out of this radio, they belong to the second
 one, which has no driver yet. Channels 100 to 144 need radar detection. In Europe the radio listens for one minute before
 it starts at 80 MHz on channel 100, and for ten minutes at 160 MHz, because of the weather radars.
 
-**2.4 GHz:** the radio in the BCM6750 needs the free driver `b67`, which is being written in
+**2.4 GHz:** the radio in the main chip needs the free driver `b67`, which is being written in
 [b43-next](https://github.com/aleferri/b43-next). It already runs on the AX73, but only at a short range. It is not in
 this tree.
 
 ## Building
 
-You need what OpenWrt needs on a Linux host, and `unsquashfs` (squashfs-tools) for the vendor files. This is for the
-AX73; for the GX90 the first step is different ([FIRMWARE.md](FIRMWARE.md)), and the profile is `gx90.seed`.
+You need what OpenWrt needs on a Linux host, and also `curl` and `unsquashfs` (squashfs-tools). One command does all of
+it for one router, `ax73` or `gx90`:
 
 ```sh
 git clone <this repository> openwrt && cd openwrt
-
-# 1. vendor files, from the vendors' own downloads (tplink-bca/FIRMWARE.md says which)
-tplink-bca/scripts/extract-firmware.py --ax73 "Archer AX73_V1_240407.zip" \
-	--raxe500 RAXE500-V1.2.14.114_2.0.67.zip
-
-# 2. feeds, at the revisions this was tested with
-./scripts/feeds update -a && ./scripts/feeds install -a
-
-# 3. configuration and build
-cp tplink-bca/profiles/ax73.seed .config && make defconfig
-make -j"$(nproc)"
+tplink-bca/build.sh ax73
 ```
+
+It gets the vendor files from the vendors' own servers and checks them ([FIRMWARE.md](FIRMWARE.md)): 120 MB for the AX73,
+850 MB for the GX90. Then it gets the feeds, sets the configuration and builds. To change the configuration, run
+`make menuconfig` and then the command again.
 
 The images are in `bin/targets/bcmbca/cortexa7_hwfpe/`:
 

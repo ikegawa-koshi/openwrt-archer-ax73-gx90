@@ -1,9 +1,13 @@
 # OpenWrt for the TP-Link Archer AX73 v1 and Archer GX90 v1
 
-This repository is OpenWrt with an experimental port to the TP-Link Archer AX73 v1 (Broadcom BCM6750) and Archer GX90 v1
-(BCM6755). It is for people who want to help or to port another router with these chips, not for daily use: on both
-routers one of the Wi-Fi radios has no driver yet. It holds source code only: no images and no vendor files. Start with
-[tplink-bca/README.md](tplink-bca/README.md), it says what works. Report problems with this port here, not to OpenWrt.
+> **Experimental, for testing only.** Not everything works yet and it is not stable. It still needs a lot of debugging,
+> testing and patches. For now it is not recommended as your daily or main router.
+
+This repository is OpenWrt with a port to the TP-Link Archer AX73 v1 (Broadcom BCM6750) and Archer GX90 v1 (BCM6755). It
+is for people who want to help or to port another router with these chips. The 2.4 GHz radio has no driver yet on both
+routers, the first 5 GHz radio has none on the GX90, and the GX90 only starts from RAM. There is source code only: no
+images and no vendor files. Start with [tplink-bca/README.md](tplink-bca/README.md), it says what works. Report problems
+with this port here, not to OpenWrt.
 
 Below is OpenWrt's own README.
 

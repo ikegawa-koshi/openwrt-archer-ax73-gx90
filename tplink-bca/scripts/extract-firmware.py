@@ -11,9 +11,11 @@ These files are proprietary and not in this repository (tplink-bca/FIRMWARE.md).
                   the board data of the second 5 GHz radio
   --raxe500 FILE  Netgear RAXE500 firmware V1.2.14.114, the .zip or the .chk in
                   it: the firmware of the BCM43684
-  --be900v2-gpl DIR
-                  TP-Link Archer BE900 v2 GPL code, unpacked: the firmware of the
-                  BCM54991E, the PHY of the 2.5G socket of the GX90
+  --be900v2-gpl FILE
+                  TP-Link Archer BE900 v2 GPL code, the .tar.gz ("-" reads it
+                  from the standard input) or the directory it was unpacked to:
+                  the firmware of the BCM54991E, the PHY of the 2.5G socket of
+                  the GX90
 
 Each file goes to its place in the tree and is compared with
 tplink-bca/firmware.sha256. Needs unsquashfs (squashfs-tools).
@@ -24,6 +26,7 @@ import io
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 import zlib
@@ -114,6 +117,20 @@ def from_squashfs(image, name):
         return out.read_bytes()
 
 
+def from_gpl(gpl, name):
+    """One file of a GPL package, a directory or the .tar.gz (that takes a minute)."""
+    if gpl.is_dir():
+        for path in gpl.rglob(name):
+            return path.read_bytes()
+    else:
+        source = sys.stdin.buffer if str(gpl) == "-" else gpl.open("rb")
+        with tarfile.open(fileobj=source, mode="r|gz") as tar:
+            for member in tar:
+                if member.isfile() and member.name.endswith("/" + name):
+                    return tar.extractfile(member).read()
+    raise SystemExit(f"{gpl}: no {name} in it")
+
+
 def nvram(text, path):
     """Entries of the radio at `path`, without the prefix that numbers it."""
     lines = [line.strip() for line in io.StringIO(text.decode("latin1"))]
@@ -134,7 +151,7 @@ def main():
     parser.add_argument("--ax73", metavar="FILE")
     parser.add_argument("--gx90", metavar="FILE")
     parser.add_argument("--raxe500", metavar="FILE")
-    parser.add_argument("--be900v2-gpl", metavar="DIR", type=Path)
+    parser.add_argument("--be900v2-gpl", metavar="FILE", type=Path)
     parser.add_argument("--out", metavar="DIR", type=Path, default=TOP, help="the OpenWrt tree")
     args = parser.parse_args()
     if not (args.ax73 or args.gx90 or args.raxe500 or args.be900v2_gpl):
@@ -154,10 +171,7 @@ def main():
         setting = from_squashfs(ubi_volume(d, 0), "etc/wlan/kernel_nvram.setting")
         out[GX90_NVRAM] = nvram(setting, "pci/1/1")
     if args.be900v2_gpl:
-        found = list(args.be900v2_gpl.rglob("blackfin_b0_firmware.bin"))
-        if not found:
-            raise SystemExit(f"{args.be900v2_gpl}: no blackfin_b0_firmware.bin in it")
-        d = found[0].read_bytes()
+        d = from_gpl(args.be900v2_gpl, "blackfin_b0_firmware.bin")
         # The driver sends 32-bit words, the file has them in the other byte order
         out[PHY] = struct.pack(f">{len(d) // 4}I", *struct.unpack(f"<{len(d) // 4}I", d))
     if args.raxe500:
