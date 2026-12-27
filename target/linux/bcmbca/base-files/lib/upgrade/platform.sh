@@ -52,6 +52,10 @@ platform_check_image() {
 		bcmbca_slot_check_image "$@"
 		return
 		;;
+	tplink,archer-ax73-v1)
+		tplink_check_image "$1" sysupgrade-tplink_archer-ax73-v1
+		return
+		;;
 	esac
 
 	[ "$(board_name)" = "genexis,xg6846b" ] || return 1
@@ -96,6 +100,10 @@ platform_do_upgrade() {
 	case "$(board_name)" in
 	asus,rt-ax55)
 		bcmbca_slot_upgrade "$1"
+		return
+		;;
+	tplink,archer-ax73-v1)
+		tplink_upgrade "$1"
 		return
 		;;
 	esac
@@ -266,4 +274,54 @@ bcmbca_slot_upgrade() {
 		return 1
 	}
 	v "The new firmware will boot from slot sequence $seq"
+}
+
+# Sysupgrade of the TP-Link boards. OpenWrt lives in the first of the two banks:
+# the boot files for CFE (JFFS2) in the partition "bootfs", the system in "ubi".
+# The second bank keeps the vendor's system and is never written. CFE starts it
+# whenever the first one has no complete set of boot files.
+
+# First bytes of file $2 in directory $3 of image $1, as hex
+tplink_magic() {
+	tar xOf "$1" "$3/$2" 2> /dev/null | dd bs=4 count=1 2> /dev/null | bcmbca_hex
+}
+
+# The vendor's system: JFFS2 with the boot files, then UBI after 5 MiB
+tplink_check_stock() {
+	local mtd="$(find_mtd_index stock_bank2)"
+
+	[ -n "$mtd" ] || return 1
+	case "$(dd if=/dev/mtd${mtd}ro bs=4 count=1 2> /dev/null | bcmbca_hex)" in
+	8519*) ;;
+	*) return 1 ;;
+	esac
+	[ "$(dd if=/dev/mtd${mtd}ro bs=128k skip=40 count=1 2> /dev/null | dd bs=4 count=1 2> /dev/null)" = "UBI#" ]
+}
+
+tplink_check_image() {
+	case "$(tplink_magic "$1" kernel "$2")" in
+	8519*) ;;
+	*)
+		v "The image has no JFFS2 with boot files for CFE"
+		return 1
+		;;
+	esac
+	[ "$(tplink_magic "$1" root "$2")" = 68737173 ] || {
+		v "The image has no squashfs"
+		return 1
+	}
+	tplink_check_stock || {
+		v "The second bank has no vendor firmware to fall back to"
+		return 1
+	}
+}
+
+tplink_upgrade() {
+	local CI_KERNPART=bootfs CI_ROOTPART=rootfs CI_UBIPART=ubi
+
+	# CFE reads all of this partition, and would mix what an older and longer
+	# image left behind the new one into it. Without it CFE starts the vendor's
+	# system, so an interrupted upgrade ends there.
+	mtd erase "$CI_KERNPART"
+	nand_do_upgrade "$1"
 }

@@ -21,6 +21,12 @@ genexis,xg6846b)
 	ucidef_set_led_netdev "lan4_1000" "LAN4 1000" "green:lan4" "lan4" "link_1000 tx rx"
 	ucidef_set_led_netdev "lan4_100" "LAN4 100" "amber:lan4" "lan4" "link_100 tx rx"
 	;;
+tplink,archer-ax73-v1)
+	ucidef_set_led_netdev "wan" "WAN" "wan:blue" "wan" "link tx rx"
+	ucidef_set_led_netdev "lan" "LAN" "lan" "br-lan" "link tx rx"
+	ucidef_set_led_netdev "wlan5g" "WLAN 5 GHz" "wlan5g" "phy0-ap0" "link tx rx"
+	ucidef_set_led_usbport "usb" "USB" "usb" "usb1-port1" "usb2-port1" "usb3-port1"
+	;;
 esac
 
 board_config_flush
