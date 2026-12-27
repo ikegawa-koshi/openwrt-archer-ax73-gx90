@@ -277,7 +277,8 @@ bcmbca_slot_upgrade() {
 }
 
 # Sysupgrade of the TP-Link boards. OpenWrt lives in the first of the two banks:
-# the boot files for CFE (JFFS2) in the partition "bootfs", the system in "ubi".
+# the boot files for CFE (JFFS2) in the partition "bootfs", the system (UBI) in
+# "firmware".
 # The second bank keeps the vendor's system and is never written. CFE starts it
 # whenever the first one has no complete set of boot files.
 
@@ -317,7 +318,7 @@ tplink_check_image() {
 }
 
 tplink_upgrade() {
-	local CI_KERNPART=bootfs CI_ROOTPART=rootfs CI_UBIPART=ubi
+	local CI_KERNPART=bootfs CI_ROOTPART=rootfs CI_UBIPART=firmware
 
 	# CFE reads all of this partition, and would mix what an older and longer
 	# image left behind the new one into it. Without it CFE starts the vendor's

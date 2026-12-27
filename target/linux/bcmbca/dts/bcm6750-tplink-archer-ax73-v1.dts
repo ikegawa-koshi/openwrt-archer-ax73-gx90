@@ -218,8 +218,9 @@
 				reg = <0x0100000 0x0800000>;
 			};
 
+			/* The command line of the kernel attaches this name */
 			partition@900000 {
-				label = "ubi";
+				label = "firmware";
 				reg = <0x0900000 0x2f00000>;
 			};
 
