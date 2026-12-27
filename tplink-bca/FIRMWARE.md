@@ -18,6 +18,8 @@ The images need some files that are proprietary. They are not in this repository
 |---|---|---|
 | `package/firmware/bcm43684-firmware/files/brcmfmac43684-pcie.bin` | firmware of the second 5 GHz radio | Netgear's firmware, as above |
 | `.../files/brcmfmac43684-pcie.tplink,archer-gx90-v1.txt` | how this radio is wired on this board, and default calibration | TP-Link's firmware 1.2.3 (2025-06-03) for the Archer GX90 v1 |
+| `package/firmware/b67-firmware/files/*.fw` (13 files) | microcode of the two radios in the BCM6755 | ASUS's firmware, as above |
+| `.../files/tplink,archer-gx90-v1-2g.txt`, `...-5g.txt` | how these two are wired on this board, and default calibration | TP-Link's firmware, as above |
 | `package/firmware/bcm5499x-firmware/files/bcm5499x-b0.bin` | firmware 2.3.3 of the 2.5G PHY, a BCM54991E | TP-Link's GPL code for the Archer BE900 v2 |
 
 The microcode has to be of this release: with the one from the AX73's own firmware the `b67` driver receives but cannot

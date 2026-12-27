@@ -19,7 +19,7 @@ able to recover the router without this page. There are only sources here: no im
 
 - both: a build from a fresh clone, NAT in both directions, and an access point on 5 GHz with WPA2 and one client, an
   Archer AX6000
-- AX73: `sysupgrade` with the settings kept
+- AX73: `sysupgrade` with the settings kept, and an access point on 2.4 GHz with the same client
 - GX90: NAT in both directions at the same time, UDP, 120 connections at once, and the sockets switched off and on under
   load
 
@@ -38,8 +38,8 @@ output of `dmesg` and `logread`. Take out MAC addresses, serial numbers and pass
 | NAT with hardware flow offloading | 940 Mb/s both ways, a quarter of one core | 940 Mb/s both ways, a quarter of one core |
 | Flash | yes, OpenWrt in the first bank | read only, OpenWrt starts from RAM |
 | 5 GHz, BCM43684 | access point: 912 Mb/s to a client, 906 Mb/s from it (80 MHz) | access point, only channel 100 and up: 1480 Mb/s to a client, 1444 Mb/s from it (160 MHz), 1077 and 954 Mb/s at 80 MHz |
-| 2.4 GHz, in the main chip | no | no |
-| Second 5 GHz radio, in the BCM6755 | - | no |
+| 2.4 GHz, in the main chip | access point: 178 Mb/s to a client, 241 Mb/s from it (20 MHz, 10 dBm for each antenna) | the driver finds it, not tried on the air |
+| Second 5 GHz radio, in the BCM6755 | - | the driver finds it, switched off for now |
 | USB | the controllers start | yes: USB 3.0 at 303 MB/s, USB 2.0 at 36 MB/s |
 | LEDs | yes | no |
 | Buttons | yes | reset, Wi-Fi and WPS; the LED button not yet |
@@ -50,7 +50,13 @@ offloading type: Hardware". It is for IPv4 TCP and UDP between the LAN sockets a
 PPPoE on the WAN. All other traffic goes through the software. The four LAN sockets of the GX90 share a link of 1 Gb/s
 to the chip, so its 2.5G socket cannot give them more than that together.
 
-The access points were on the air for about a minute each: the AX73 on channel 36 at 80 MHz, the GX90 on channel 100.
+The access points were on the air for about a minute each: the AX73 on channel 36 at 80 MHz and on channel 6, the GX90 on
+channel 100. The client was next to the router, so nothing is known about the range.
+
+**The radios inside the main chips** use the free driver `b67`, which is being written in
+[b43-next](https://github.com/aleferri/b43-next) for the ASUS RT-AX55. The changes for these two routers are in
+`package/kernel/b67/patches`. It takes the power control from the board data of the router and does not transmit without
+them, so do not copy those files from one model to another.
 
 **Channels of the GX90:** a filter on the board keeps the lower channels out of this radio, they belong to the second
 one, which has no driver yet. Channels 100 to 144 need radar detection. In Europe the radio listens for one minute before
@@ -58,10 +64,8 @@ it starts at 80 MHz on channel 100, and for ten minutes at 160 MHz, because of t
 
 ## What does not work yet
 
-- **2.4 GHz** on both routers, and the second 5 GHz radio of the GX90. They need the free driver `b67`, which is being
-  written in [b43-next](https://github.com/aleferri/b43-next). It already runs on the 2.4 GHz radio of the AX73, but only
-  at a short range. It is not in this tree.
-- **GX90:** installing OpenWrt into the flash, the LEDs and the LED button.
+- **GX90:** the 2.4 GHz radio and the second 5 GHz radio were not on the air yet. Installing OpenWrt into the flash, the
+  LEDs and the LED button.
 - **Flow offloading in hardware** for IPv6, PPPoE and VLANs.
 
 Not tried on these routers: WPA3, many clients, long runs, and on the AX73 also 160 MHz, radar detection and a USB disk
@@ -77,8 +81,8 @@ git clone <this repository> openwrt && cd openwrt
 tplink-bca/build.sh ax73
 ```
 
-It gets the vendor files from the vendors' own servers and checks them ([FIRMWARE.md](FIRMWARE.md)): 120 MB for the AX73,
-850 MB for the GX90. Then it gets the feeds, sets the configuration and builds. To change the configuration, run
+It gets the vendor files from the vendors' own servers and checks them ([FIRMWARE.md](FIRMWARE.md)): 190 MB for the AX73,
+920 MB for the GX90. Then it gets the feeds, sets the configuration and builds. To change the configuration, run
 `make menuconfig` and then the command again. It takes about 20 GB of disk space, and the first time a while: 37 minutes
 here with five threads.
 
@@ -156,6 +160,8 @@ vendor's GPL code (`boardparms_63178.c`, `boardparms_47622.c`) tells how a board
 - The target, the drivers of the BCM47622 and much else: Ho Jie Feng and the others in pull request #27323.
 - The Ethernet driver of the BCM6750 with flow offloading: Wadim Mueller and the
   [RAX50v2 port](https://github.com/negrusti/RAX50v2). Added here: a transmit ring for each port of the switch.
+- The driver `b67` of the radios inside the BCM6750 and BCM6755: Ho Jie Feng and Alessio Ferri, in
+  [b43-next](https://github.com/aleferri/b43-next). Added here: the BCM6750, and the data of other boards.
 - The driver of the BCM43684 (`brcmfmac`): 74 patches from the
   [port to the Archer AX6000 and AX11000](https://github.com/mlody1212/openwrt-archer-ax6000-11000), some by Peter
   Bjursten.
