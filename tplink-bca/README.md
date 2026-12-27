@@ -22,8 +22,8 @@ Report problems here, not to OpenWrt.
 |---|---|---|
 | Cores, console, restart, watchdog | yes, 3 | yes, 4 |
 | LAN | yes, 1 Gb/s | yes, 1 Gb/s, one socket tried |
-| WAN | yes, 1 Gb/s | yes, 2.5 Gb/s: 2.1 Gb/s in and 1.7 Gb/s out, one core is the limit |
-| NAT | 940 Mb/s both ways with hardware flow offloading, a quarter of one core | not tried |
+| WAN | yes, 1 Gb/s | yes, 2.5 Gb/s: up to 2.1 Gb/s into the router and 2.3 Gb/s out of it |
+| NAT with hardware flow offloading | 940 Mb/s both ways, a quarter of one core | 940 Mb/s both ways, a quarter of one core |
 | Flash | yes, OpenWrt in the first bank | read only, OpenWrt starts from RAM |
 | 5 GHz, BCM43684 | access point: 912 Mb/s to a client, 906 Mb/s from it (80 MHz) | the firmware starts, no access point tried |
 | 2.4 GHz, in the BCM6750 | no | no |
@@ -32,6 +32,11 @@ Report problems here, not to OpenWrt.
 | LEDs | yes | no |
 | Buttons | yes | reset, Wi-Fi and WPS; the LED button not yet |
 | Temperature | yes | yes |
+
+**Flow offloading** is off by default, as everywhere in OpenWrt. Switch it on in LuCI under Network, Firewall, "Flow
+offloading type: Hardware". It is for IPv4 TCP and UDP between the LAN sockets and the WAN socket, without VLAN or
+PPPoE on the WAN. All other traffic goes through the software. The four LAN sockets of the GX90 share a link of 1 Gb/s
+to the chip, so its 2.5G socket cannot give them more than that together.
 
 The access point was tried with one client (an Archer AX6000) next to it, for less than a minute, on channel 36. WPA3,
 160 MHz, channels with radar detection and many clients were not tried on this router.
@@ -42,12 +47,13 @@ this tree.
 
 ## Building
 
-You need what OpenWrt needs on a Linux host, and `unsquashfs` (squashfs-tools) for the vendor files.
+You need what OpenWrt needs on a Linux host, and `unsquashfs` (squashfs-tools) for the vendor files. This is for the
+AX73; for the GX90 the first step is different ([FIRMWARE.md](FIRMWARE.md)), and the profile is `gx90.seed`.
 
 ```sh
 git clone <this repository> openwrt && cd openwrt
 
-# 1. vendor files, from the vendors' own downloads (links in tplink-bca/FIRMWARE.md)
+# 1. vendor files, from the vendors' own downloads (tplink-bca/FIRMWARE.md says which)
 tplink-bca/scripts/extract-firmware.py --ax73 "Archer AX73_V1_240407.zip" \
 	--raxe500 RAXE500-V1.2.14.114_2.0.67.zip
 
@@ -62,7 +68,7 @@ make -j"$(nproc)"
 The images are in `bin/targets/bcmbca/cortexa7_hwfpe/`:
 
 - `...-tplink_archer-ax73-v1-initramfs.elf`: all of OpenWrt in one file, starts from RAM and writes nothing
-- `...-tplink_archer-ax73-v1-squashfs-sysupgrade.bin`: for the flash
+- `...-tplink_archer-ax73-v1-squashfs-sysupgrade.bin`: for the flash. There is none for the GX90 yet.
 
 ## Starting it from RAM
 
@@ -116,6 +122,8 @@ vendor's GPL code (`boardparms_63178.c`, `boardparms_47622.c`) tells how a board
 - The driver of the BCM43684 (`brcmfmac`): 74 patches from the
   [port to the Archer AX6000 and AX11000](https://github.com/mlody1212/openwrt-archer-ax6000-11000), some by Peter
   Bjursten.
+- Flow offloading on the BCM6755: written here for the driver of #27323. How the packet engine works was found out by
+  the RAX50v2 port.
 - The rest of the two boards: this repository.
 
 Everything is under the licences of OpenWrt and Linux (GPL-2.0).
