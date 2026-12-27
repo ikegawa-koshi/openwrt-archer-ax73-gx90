@@ -1,0 +1,33 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The kernel leaves all interrupts on the first core. Give the receive queues of
+# the Ethernet controllers a core of their own, and the transmit queues another
+# one. The first core keeps the rest, such as the Wi-Fi.
+
+START=98
+
+# Name of the interrupts as in /proc/interrupts, core
+irq_to_core() {
+	local irq
+
+	for irq in $(awk -v name="$1" 'index($NF, name) == 1 { print $1 + 0 }' /proc/interrupts); do
+		echo "$2" > "/proc/irq/$irq/smp_affinity_list"
+	done
+}
+
+boot() {
+	case "$(board_name)" in
+	asus,rt-ax55|\
+	tplink,archer-gx90-v1)
+		irq_to_core 80400000.ethernet-rx 1
+		irq_to_core 80500000.ethernet-rx 2
+		irq_to_core 80400000.ethernet-tx 3
+		irq_to_core 80500000.ethernet-tx 3
+		;;
+	tplink,archer-ax73-v1)
+		irq_to_core eth0-rx 1
+		irq_to_core eth0-tx 2
+		;;
+	esac
+}
