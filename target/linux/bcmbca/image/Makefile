@@ -9,6 +9,7 @@ CFE_IMAGE := $(CURDIR)/bcmbca-cfe-image.py
 # firmware. It isn't shipped with OpenWrt and has to be extracted to
 # dl/<device>-cferam.000. CFE_RAM_SHA256 lists the builds known to work.
 DEVICE_VARS += CFE_RAM_FILE CFE_RAM_SHA256 CFE_DTB_NAME CFE_WFI_CHIP_ID CFE_WFI_FLASH_TYPE
+DEVICE_VARS += CFE_SEQUENCE
 
 include $(TOPDIR)/target/linux/bcmbca/kernel.mk
 
@@ -54,6 +55,21 @@ define Build/cfe-wfi-tag
 	mv $@.new $@
 endef
 
+# JFFS2 boot partition of the TP-Link boards
+define Build/cfe-jffs2
+	$(CFE_IMAGE) jffs2 --kernel $@ --elf $(KDIR)/vmlinux.elf \
+		--dtb $(KDIR)/image-$(DEVICE_DTS).dtb --dtb-name $(CFE_DTB_NAME) \
+		--cferam $(CFE_RAM_FILE) --cferam-sha256 $(CFE_RAM_SHA256) \
+		--sequence $(CFE_SEQUENCE) --peb-size $(BLOCKSIZE:%k=%KiB) \
+		--mkfs-jffs2 $(STAGING_DIR_HOST)/bin/mkfs.jffs2 -o $@.new
+	mv $@.new $@
+endef
+
+# Kernel with the initramfs, for the "r" command of CFE
+define Build/cfe-ram-elf
+	$(CFE_IMAGE) ram-elf --elf $(KDIR)/vmlinux-initramfs.elf -o $@
+endef
+
 define Device/Default
   PROFILES := Default
   DEVICE_DTS = $$(SOC)-$(subst _,-,$(1))
@@ -62,6 +78,7 @@ define Device/Default
   CFE_DTB_NAME :=
   CFE_WFI_CHIP_ID :=
   CFE_WFI_FLASH_TYPE :=
+  CFE_SEQUENCE :=
 endef
 
 include $(SUBTARGET).mk

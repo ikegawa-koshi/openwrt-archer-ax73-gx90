@@ -11,6 +11,8 @@ Subcommands:
   bootfs    boot-file volume content ("filestruct_full.bin") of boards with
             two pureUBI firmware slots, such as the BCM47622
   slot-ubi  UBI image of one such firmware slot (with ubinize)
+  jffs2     JFFS2 boot partition of the TP-Link boards
+  ram-elf   kernel for the "r" command of CFE, which starts it from RAM
 
 Record list (METADATA volumes and the boot files)
 -------------------------------------------------
@@ -50,7 +52,16 @@ followed by an LZMA-alone stream; load is p_vaddr of the first PT_LOAD
 segment and entry is e_entry of the kernel ELF. CFE decompresses it to
 physical load & 0xffffff (below 0xf00000) and copies the DTB to 0x8000.
 
-UBI volumes, in this order:
+JFFS2 boot partition (jffs2)
+----------------------------
+The TP-Link boards have two firmware banks. Each begins with a JFFS2 file
+system (little endian, not compressed) that holds cferam.NNN, vmlinux.lz and
+the DTB; the UBI with the system follows. The boot ROM code takes the bank
+with the higher NNN, and the other one if that cferam is not complete. It
+skips a directory entry of version 0. mkfs.jffs2 gives that number to the first
+file, so an empty file, first by name, takes it.
+
+UBI volumes of a slot-ubi image, in this order:
 
   id  name                 type     size
   10  filestruct_full.bin  static   boot-file records
@@ -81,6 +92,8 @@ DTB_ADDR = 0x8000
 # CFE refuses DTBs above 0x7c00 bytes, but then opens them with 0x800 bytes
 # of headroom, which only stays inside its 0x8000 buffer up to 0x7800 bytes.
 DTB_MAX = 0x7800
+
+JFFS2_FIRST = "1-openwrt"
 
 
 def crc(data):
@@ -203,6 +216,56 @@ def bootfs(args):
     args.output.write_bytes(slot_records(sorted(files.items())))
 
 
+def jffs2(args):
+    dtb = args.dtb.read_bytes()
+    if len(dtb) > DTB_MAX:
+        raise ValueError(f"DTB is {len(dtb)} bytes, CFE takes at most {DTB_MAX}")
+    cferam = args.cferam.read_bytes()
+    if hashlib.sha256(cferam).hexdigest() not in args.cferam_sha256:
+        raise ValueError(f"{args.cferam} is not a supported cferam.000 build")
+    load, entry = elf_load_entry(args.elf.read_bytes())
+    files = {JFFS2_FIRST: b"",
+             f"cferam.{args.sequence:03d}": cferam,
+             "vmlinux.lz": vmlinux_lz(args.kernel.read_bytes(), load, entry),
+             args.dtb_name: dtb}
+    if min(files) != JFFS2_FIRST:
+        raise ValueError(f"{JFFS2_FIRST} is not the first file")
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as directory:
+        root = Path(directory) / "root"
+        root.mkdir(mode=0o755)
+        for name, data in files.items():
+            (root / name).write_bytes(data)
+            (root / name).chmod(0o644)
+        subprocess.run([args.mkfs_jffs2, "--pad", "--little-endian",
+                        "--squash-uids", "-e", args.peb_size, "-m", "none",
+                        "-n", "-d", str(root), "-o", str(args.output)],
+                       check=True)
+
+
+def ram_elf(args):
+    """Give the segments of a kernel ELF their physical addresses."""
+    elf = bytearray(args.elf.read_bytes())
+    _, entry = elf_load_entry(elf)
+    phoff = struct.unpack_from("<I", elf, 28)[0]
+    phentsize, phnum = struct.unpack_from("<HH", elf, 42)
+    end = 0
+    for i in range(phnum):
+        ofs = phoff + i * phentsize
+        p_type, _, p_vaddr, _, _, p_memsz = struct.unpack_from("<6I", elf, ofs)
+        if p_type != 1:                                 # not PT_LOAD
+            struct.pack_into("<I", elf, ofs, 0)
+            continue
+        phys = p_vaddr & 0xfffffff
+        if phys < 2 * DTB_ADDR:
+            raise ValueError(f"kernel segment at {phys:#x} overlaps the DTB")
+        end = max(end, phys + p_memsz)
+        struct.pack_into("<II", elf, ofs + 8, phys, phys)
+    if end > CFE_RAM_BASE:
+        raise ValueError(f"kernel ends at {end:#x}, CFE RAM is at {CFE_RAM_BASE:#x}")
+    struct.pack_into("<I", elf, 24, entry & 0xfffffff)
+    args.output.write_bytes(elf)
+
+
 def slot_ubi(args):
     with tempfile.TemporaryDirectory(dir=args.output.parent) as directory:
         tmp = Path(directory)
@@ -265,6 +328,28 @@ def main():
     p.add_argument("--page-size", required=True, help="ubinize -m")
     p.add_argument("-o", "--output", type=Path, required=True)
     p.set_defaults(func=slot_ubi)
+    p = commands.add_parser("jffs2", help="JFFS2 boot partition (TP-Link)")
+    p.add_argument("--kernel", type=Path, required=True,
+                   help="LZMA-alone kernel image")
+    p.add_argument("--elf", type=Path, required=True,
+                   help="kernel ELF (load/entry)")
+    p.add_argument("--dtb", type=Path, required=True, help="device tree blob")
+    p.add_argument("--dtb-name", required=True,
+                   help="file name CFE looks up, e.g. 963178.dtb")
+    p.add_argument("--cferam", type=Path, required=True,
+                   help="vendor cferam.000")
+    p.add_argument("--cferam-sha256", nargs="+", required=True,
+                   help="SHA-256 of the cferam.000 builds known to work")
+    p.add_argument("--sequence", type=int, choices=range(1, 1000),
+                   metavar="1..999", required=True, help="NNN of cferam.NNN")
+    p.add_argument("--peb-size", required=True, help="mkfs.jffs2 -e")
+    p.add_argument("--mkfs-jffs2", default="mkfs.jffs2")
+    p.add_argument("-o", "--output", type=Path, required=True)
+    p.set_defaults(func=jffs2)
+    p = commands.add_parser("ram-elf", help="kernel to start from RAM")
+    p.add_argument("--elf", type=Path, required=True, help="kernel ELF")
+    p.add_argument("-o", "--output", type=Path, required=True)
+    p.set_defaults(func=ram_elf)
     args = parser.parse_args()
     try:
         args.func(args)

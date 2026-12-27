@@ -33,3 +33,52 @@ define Device/asus_rt-ax55
   IMAGE_SIZE := 50432k
 endef
 TARGET_DEVICES += asus_rt-ax55
+
+# The CFE of TP-Link takes the boot files from JFFS2, and its web page only takes
+# images signed by TP-Link. OpenWrt starts from RAM first (initramfs) and then
+# installs itself with sysupgrade, into the first of the two banks.
+define Device/tplink-bca
+  DEVICE_VENDOR := TP-Link
+  DEVICE_DTS_DIR := ../dts
+  KERNEL_DEPENDS = $$(wildcard ../dts/$$(DEVICE_DTS).dts ../dts/*.dtsi) $(CFE_IMAGE)
+  # Needs the vendor cferam.000, which buildbots don't have
+  DEFAULT := n
+  KERNEL_NAME := Image
+  KERNEL := kernel-bin | lzma -d22 | cfe-jffs2
+  KERNEL_INITRAMFS := cfe-ram-elf
+  KERNEL_INITRAMFS_SUFFIX := .elf
+  KERNEL_SIZE := 8192k
+  FILESYSTEMS := squashfs
+  BLOCKSIZE := 128k
+  PAGESIZE := 2048
+  IMAGES := sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+  # "r" does not load a DTB, the CFE command "ldt" does that before it
+  ARTIFACTS := board.dtb
+  ARTIFACT/board.dtb := append-dtb
+  # Higher than any number the vendor's firmware has reached
+  CFE_SEQUENCE := 900
+endef
+
+define Device/tplink_archer-ax73-v1
+  $(Device/tplink-bca)
+  SOC := bcm6750
+  DEVICE_MODEL := Archer AX73
+  DEVICE_VARIANT := v1
+  CFE_DTB_NAME := 963178.dtb
+  # cferam.000 of the firmware 1.3.6 Build 20240407 (EU)
+  CFE_RAM_SHA256 := 467c47330efc615856d5ae84139ed7559a6a709a40b336626c25f264122b3a13
+  DEVICE_PACKAGES := kmod-usb-ohci kmod-usb2 kmod-usb3 kmod-usb-ledtrig-usbport
+endef
+TARGET_DEVICES += tplink_archer-ax73-v1
+
+# Only an image for RAM: nothing has run on this router yet
+define Device/tplink_archer-gx90-v1
+  $(Device/tplink-bca)
+  SOC := bcm6755
+  DEVICE_MODEL := Archer GX90
+  DEVICE_VARIANT := v1
+  KERNEL := kernel-bin
+  IMAGES :=
+endef
+TARGET_DEVICES += tplink_archer-gx90-v1
