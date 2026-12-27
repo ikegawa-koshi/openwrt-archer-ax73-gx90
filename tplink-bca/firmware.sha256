@@ -2,3 +2,5 @@
 467c47330efc615856d5ae84139ed7559a6a709a40b336626c25f264122b3a13  dl/tplink-archer-ax73-v1-cferam.000
 b9caeefda409b7a4c351b71aebae4dc8d196b3b46fe7b55b04aee728ab2cc8c0  package/firmware/bcm43684-firmware/files/brcmfmac43684-pcie.bin
 339a60d56214eaccdae563ec44be65b3e03d3bda0b5fcc56fef655828d732178  package/firmware/bcm43684-firmware/files/brcmfmac43684-pcie.tplink,archer-ax73-v1.txt
+1025fb479b39a21af021f1c2fd242d73922e010938d63e77fb52ffbd22a55ad0  package/firmware/bcm43684-firmware/files/brcmfmac43684-pcie.tplink,archer-gx90-v1.txt
+026408a3ba8c290a7eb322ff3688389a0d4449b6b25c3ed33ad78f1301ae0d37  package/firmware/bcm5499x-firmware/files/bcm5499x-b0.bin

@@ -14,7 +14,10 @@ PKG_MAINTAINER:=mlody1212 <kudzo51@gmail.com>
 include $(INCLUDE_DIR)/package.mk
 
 NAME43684:=brcmfmac43684-pcie
-BOARDS43684:=tplink,archer-ax73-v1
+# Only the routers that the image is for, so nobody needs the files of the others
+BOARDS43684:=$(foreach d,tplink_archer-ax73-v1 tplink_archer-gx90-v1, \
+	$(if $(CONFIG_TARGET_bcmbca_cortexa7_hwfpe_DEVICE_$(d))$(CONFIG_TARGET_DEVICE_bcmbca_cortexa7_hwfpe_DEVICE_$(d)), \
+		$(subst _,$(comma),$(d))))
 
 define Package/bcm43684-firmware
   SECTION:=firmware

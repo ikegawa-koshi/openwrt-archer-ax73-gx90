@@ -16,7 +16,8 @@ genexis,xg6846b)
 	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan sfp"
 	ucidef_set_label_macaddr "$(cat /sys/class/net/lan1/address)"
 	;;
-tplink,archer-ax73-v1)
+tplink,archer-ax73-v1|\
+tplink,archer-gx90-v1)
 	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
 	mac="$(tplink_base_mac)"
 	[ -n "$mac" ] && {
@@ -24,9 +25,6 @@ tplink,archer-ax73-v1)
 		ucidef_set_interface_macaddr "wan" "$(macaddr_add "$mac" 1)"
 		ucidef_set_label_macaddr "$mac"
 	}
-	;;
-tplink,archer-gx90-v1)
-	ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
 	;;
 esac
 

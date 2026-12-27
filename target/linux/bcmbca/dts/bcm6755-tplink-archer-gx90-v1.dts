@@ -2,7 +2,7 @@
 /*
  * TP-Link Archer GX90 v1. The pins and the wiring come from the board table in
  * the GPL release (TP6755_AX90V1 in boardparms_47622.c) and from the log of the
- * vendor's firmware. Works from RAM: four cores, console, LAN sockets, flash.
+ * vendor's firmware.
  */
 
 /dts-v1/;
@@ -349,11 +349,6 @@
 		full-duplex;
 	};
 };
-
-/*
- * sysport1 goes to the 2.5G port: a SerDes and a BCM54991EL at MDIO address
- * 0x1f. The driver knows neither of them yet.
- */
 
 /* The 2.5G socket, through the SerDes */
 &sysport1 {

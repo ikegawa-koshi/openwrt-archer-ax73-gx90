@@ -70,7 +70,7 @@ define Device/tplink_archer-ax73-v1
 endef
 TARGET_DEVICES += tplink_archer-ax73-v1
 
-# Only an image for RAM: nothing has run on this router yet
+# Only an image for RAM, it does not install itself yet
 define Device/tplink_archer-gx90-v1
   $(Device/tplink-bca)
   SOC := bcm6755
@@ -78,5 +78,8 @@ define Device/tplink_archer-gx90-v1
   DEVICE_VARIANT := v1
   KERNEL := kernel-bin
   IMAGES :=
+  DEVICE_PACKAGES := bcm43684-firmware bcm5499x-firmware iwinfo \
+	kmod-nft-offload kmod-usb-ohci kmod-usb2 kmod-usb3 \
+	kmod-usb-ledtrig-usbport wireless-regdb wpad-mbedtls
 endef
 TARGET_DEVICES += tplink_archer-gx90-v1

@@ -7,8 +7,13 @@ These files are proprietary and not in this repository (tplink-bca/FIRMWARE.md).
 
   --ax73 FILE     TP-Link Archer AX73 v1 firmware, the .zip or the .bin in it:
                   cferam.000, and the board data of the 5 GHz radio
+  --gx90 FILE     TP-Link Archer GX90 v1 firmware, the .zip or the .bin in it:
+                  the board data of the second 5 GHz radio
   --raxe500 FILE  Netgear RAXE500 firmware V1.2.14.114, the .zip or the .chk in
                   it: the firmware of the BCM43684
+  --be900v2-gpl DIR
+                  TP-Link Archer BE900 v2 GPL code, unpacked: the firmware of the
+                  BCM54991E, the PHY of the 2.5G socket of the GX90
 
 Each file goes to its place in the tree and is compared with
 tplink-bca/firmware.sha256. Needs unsquashfs (squashfs-tools).
@@ -28,6 +33,8 @@ TOP = Path(__file__).resolve().parents[2]
 RADIO = "package/firmware/bcm43684-firmware/files/brcmfmac43684-pcie"
 FIRMWARE = RADIO + ".bin"
 AX73_NVRAM = RADIO + ".tplink,archer-ax73-v1.txt"
+GX90_NVRAM = RADIO + ".tplink,archer-gx90-v1.txt"
+PHY = "package/firmware/bcm5499x-firmware/files/bcm5499x-b0.bin"
 AX73_CFERAM = "dl/tplink-archer-ax73-v1-cferam.000"
 
 
@@ -125,10 +132,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ax73", metavar="FILE")
+    parser.add_argument("--gx90", metavar="FILE")
     parser.add_argument("--raxe500", metavar="FILE")
+    parser.add_argument("--be900v2-gpl", metavar="DIR", type=Path)
     parser.add_argument("--out", metavar="DIR", type=Path, default=TOP, help="the OpenWrt tree")
     args = parser.parse_args()
-    if not (args.ax73 or args.raxe500):
+    if not (args.ax73 or args.gx90 or args.raxe500 or args.be900v2_gpl):
         parser.error("nothing to do")
 
     out = {}
@@ -140,6 +149,17 @@ def main():
         out[AX73_CFERAM] = cferam[0]
         setting = from_squashfs(ubi_volume(d, 0), "etc/wlan/kernel_nvram.setting")
         out[AX73_NVRAM] = nvram(setting, "pci/1/1")
+    if args.gx90:
+        d = load(args.gx90, ".bin")
+        setting = from_squashfs(ubi_volume(d, 0), "etc/wlan/kernel_nvram.setting")
+        out[GX90_NVRAM] = nvram(setting, "pci/1/1")
+    if args.be900v2_gpl:
+        found = list(args.be900v2_gpl.rglob("blackfin_b0_firmware.bin"))
+        if not found:
+            raise SystemExit(f"{args.be900v2_gpl}: no blackfin_b0_firmware.bin in it")
+        d = found[0].read_bytes()
+        # The driver sends 32-bit words, the file has them in the other byte order
+        out[PHY] = struct.pack(f">{len(d) // 4}I", *struct.unpack(f"<{len(d) // 4}I", d))
     if args.raxe500:
         d = load(args.raxe500, ".chk")
         start = d.find(b"hsqs")
