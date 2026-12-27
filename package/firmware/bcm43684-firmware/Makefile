@@ -11,13 +11,18 @@ PKG_RELEASE:=1
 PKG_FLAGS:=nonshared
 PKG_MAINTAINER:=mlody1212 <kudzo51@gmail.com>
 
+DEVICES43684:=tplink_archer-ax73-v1 tplink_archer-gx90-v1
+SELECTED43684=CONFIG_TARGET_bcmbca_cortexa7_hwfpe_DEVICE_$(1) \
+	CONFIG_TARGET_DEVICE_bcmbca_cortexa7_hwfpe_DEVICE_$(1)
+# Another router needs another package
+PKG_CONFIG_DEPENDS:=$(foreach d,$(DEVICES43684),$(call SELECTED43684,$(d)))
+
 include $(INCLUDE_DIR)/package.mk
 
 NAME43684:=brcmfmac43684-pcie
 # Only the routers that the image is for, so nobody needs the files of the others
-BOARDS43684:=$(foreach d,tplink_archer-ax73-v1 tplink_archer-gx90-v1, \
-	$(if $(CONFIG_TARGET_bcmbca_cortexa7_hwfpe_DEVICE_$(d))$(CONFIG_TARGET_DEVICE_bcmbca_cortexa7_hwfpe_DEVICE_$(d)), \
-		$(subst _,$(comma),$(d))))
+BOARDS43684:=$(foreach d,$(DEVICES43684), \
+	$(if $(strip $(foreach c,$(call SELECTED43684,$(d)),$($(c)))),$(subst _,$(comma),$(d))))
 
 define Package/bcm43684-firmware
   SECTION:=firmware
