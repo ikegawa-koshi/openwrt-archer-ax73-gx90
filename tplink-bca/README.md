@@ -38,7 +38,7 @@ output of `dmesg` and `logread`. Take out MAC addresses, serial numbers and pass
 | NAT with hardware flow offloading | 940 Mb/s both ways, a quarter of one core | 940 Mb/s both ways, a quarter of one core |
 | Flash | yes, OpenWrt in the first bank | read only, OpenWrt starts from RAM |
 | 5 GHz, BCM43684 | access point: 912 Mb/s to a client, 906 Mb/s from it (80 MHz) | access point, only channel 100 and up: 1480 Mb/s to a client, 1444 Mb/s from it (160 MHz), 1077 and 954 Mb/s at 80 MHz |
-| 2.4 GHz, in the main chip | access point: 178 Mb/s to a client, 241 Mb/s from it (20 MHz, 10 dBm for each antenna) | the driver finds it, not tried on the air |
+| 2.4 GHz, in the main chip | access point: 226 Mb/s to a client, 237 Mb/s from it (20 MHz, 10 dBm for each antenna) | the driver finds it, not tried on the air |
 | Second 5 GHz radio, in the BCM6755 | - | the driver finds it, switched off for now |
 | USB | the controllers start | yes: USB 3.0 at 303 MB/s, USB 2.0 at 36 MB/s |
 | LEDs | yes | no |
@@ -52,6 +52,9 @@ to the chip, so its 2.5G socket cannot give them more than that together.
 
 The access points were on the air for about a minute each: the AX73 on channel 36 at 80 MHz and on channel 6, the GX90 on
 channel 100. The client was next to the router, so nothing is known about the range.
+
+**Keep USB 3.0 hubs and network cards away from the router** when you test 2.4 GHz. A hub on the same desk made the AX73
+miss many beacons of the networks around, and the speed fell to between 99 and 178 Mb/s.
 
 **The radios inside the main chips** use the free driver `b67`, which is being written in
 [b43-next](https://github.com/aleferri/b43-next) for the ASUS RT-AX55. The changes for these two routers are in

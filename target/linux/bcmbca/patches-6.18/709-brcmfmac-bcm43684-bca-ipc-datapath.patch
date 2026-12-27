@@ -730,14 +730,14 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 +		return;
 +	}
 +
-+	/* There was a pr_err here on EVERY firmware event ("FWEH-DIAG evt=..."), added
-+	 * during task #53 to settle whether ASSOC_IND was being dropped by the
-+	 * length check. It did its job and was REMOVED 2026-08-09: this function is
-+	 * called from the RX path, and on a 115200 serial console one printk is
-+	 * a synchronous ~17 ms write blocking the only data thread. Exactly that
-+	 * mechanism (in msgbuf/pcie instead) cost 60% packet loss - see
-+	 * docs/WIFI-BCA-IPC-KONKLUZJE.md, section 2026-08-09. For debugging use
-+	 * brcmf_dbg(EVENT, ...), which compiles to nothing without BRCMF_DEBUG. */
++	/*
++	 * No pr_err() here, not even for debugging: this function is called from
++	 * the RX path, and on a serial console at 115200 baud one line takes about
++	 * 17 ms. No data are handled in that time. In another place of this driver
++	 * it cost 60 % of the packets.
++	 * Use brcmf_dbg(EVENT, ...) instead, which compiles to nothing without
++	 * BRCMF_DEBUG.
++	 */
 +	brcmf_dbg(EVENT, "evt=%u datalen=%u pkt=%u\n",
 +		  fwevt_idx, datalen, packet_len);
 +
