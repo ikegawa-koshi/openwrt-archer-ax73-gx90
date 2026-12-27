@@ -25,7 +25,7 @@ Report problems here, not to OpenWrt.
 | WAN | yes, 1 Gb/s | yes, 2.5 Gb/s: up to 2.1 Gb/s into the router and 2.3 Gb/s out of it |
 | NAT with hardware flow offloading | 940 Mb/s both ways, a quarter of one core | 940 Mb/s both ways, a quarter of one core |
 | Flash | yes, OpenWrt in the first bank | read only, OpenWrt starts from RAM |
-| 5 GHz, BCM43684 | access point: 912 Mb/s to a client, 906 Mb/s from it (80 MHz) | the firmware starts, no access point tried |
+| 5 GHz, BCM43684 | access point: 912 Mb/s to a client, 906 Mb/s from it (80 MHz) | access point, only channel 100 and up: 1480 Mb/s to a client, 1444 Mb/s from it (160 MHz), 1077 and 954 Mb/s at 80 MHz |
 | 2.4 GHz, in the BCM6750 | no | no |
 | Second 5 GHz radio, in the BCM6755 | - | no |
 | USB | the controllers start | yes: USB 3.0 at 303 MB/s, USB 2.0 at 36 MB/s |
@@ -38,8 +38,13 @@ offloading type: Hardware". It is for IPv4 TCP and UDP between the LAN sockets a
 PPPoE on the WAN. All other traffic goes through the software. The four LAN sockets of the GX90 share a link of 1 Gb/s
 to the chip, so its 2.5G socket cannot give them more than that together.
 
-The access point was tried with one client (an Archer AX6000) next to it, for less than a minute, on channel 36. WPA3,
-160 MHz, channels with radar detection and many clients were not tried on this router.
+The access points were tried with one client (an Archer AX6000) next to them, for about a minute each: the AX73 on
+channel 36 at 80 MHz, the GX90 on channel 100. WPA3 and many clients were not tried on these routers, nor were 160 MHz
+and radar detection on the AX73.
+
+**Channels of the GX90:** a filter on the board keeps channels 36 to 64 out of this radio, they belong to the second
+one, which has no driver yet. All channels it has need radar detection. In Europe the radio listens for one minute
+before it starts at 80 MHz on channel 100, and for ten minutes at 160 MHz, because of the weather radars.
 
 **2.4 GHz:** the radio in the BCM6750 needs the free driver `b67`, which is being written in
 [b43-next](https://github.com/aleferri/b43-next). It already runs on the AX73, but only at a short range. It is not in
