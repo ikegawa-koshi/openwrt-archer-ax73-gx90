@@ -1,0 +1,100 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: pcie: copy one word at a time
+
+memcpy_toio() and memcpy_fromio() use accesses of 32 bytes on 32-bit ARM. The
+PCIe window of the BCM6750 loses such writes and aborts such reads, so the
+firmware never started. Copy one word at a time.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -850,6 +850,24 @@ brcmf_pcie_copy_dev_tomem(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ }
+ 
+ 
++/* memcpy_toio() and memcpy_fromio() use accesses of 32 bytes on 32-bit ARM. The
++ * PCIe window of the BCM6750 loses such writes and aborts such reads, so copy
++ * one word at a time.
++ */
++static void
++brcmf_pcie_copy_mem_todev(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
++			  const void *srcaddr, u32 len)
++{
++	void __iomem *address = devinfo->tcm + mem_offset;
++	u32 last = 0;
++
++	__iowrite32_copy(address, srcaddr, len / 4);
++	if (len % 4) {
++		memcpy(&last, srcaddr + rounddown(len, 4), len % 4);
++		__iowrite32_copy(address + rounddown(len, 4), &last, 1);
++	}
++}
++
+ #define READCC32(devinfo, reg) brcmf_pcie_read_reg32(devinfo, \
+ 		CHIPCREGOFFS(reg))
+ #define WRITECC32(devinfo, reg, value) brcmf_pcie_write_reg32(devinfo, \
+@@ -1996,8 +2014,8 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+ 	u16 max_submissionrings;
+ 	u16 max_completionrings;
+ 
+-	memcpy_fromio(&ringinfo, devinfo->tcm + devinfo->shared.ring_info_addr,
+-		      sizeof(ringinfo));
++	brcmf_pcie_copy_dev_tomem(devinfo, devinfo->shared.ring_info_addr,
++				  &ringinfo, sizeof(ringinfo));
+ 	if (devinfo->bca_ipc) {
+ 		/* pcie_ipc_rings_t shares the first 0x34 bytes with dhi_ringinfo but
+ 		 * the max_* words @0x34/0x36/0x38 mean max_h2d/max_d2h/max_flowrings
+@@ -2087,8 +2105,8 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+ 		ringinfo.d2h_r_idx_hostaddr.high_addr =
+ 			cpu_to_le32(address >> 32);
+ 
+-		memcpy_toio(devinfo->tcm + devinfo->shared.ring_info_addr,
+-			    &ringinfo, sizeof(ringinfo));
++		brcmf_pcie_copy_mem_todev(devinfo, devinfo->shared.ring_info_addr,
++					  &ringinfo, sizeof(ringinfo));
+ 		brcmf_dbg(PCIE, "Using host memory indices\n");
+ 	}
+ 
+@@ -3268,7 +3286,8 @@ brcmf_pcie_provide_random_bytes(struct brcmf_pciedev_info *devinfo, u32 address)
+ 	u8 randbuf[BRCMF_RANDOM_SEED_LENGTH];
+ 
+ 	get_random_bytes(randbuf, BRCMF_RANDOM_SEED_LENGTH);
+-	memcpy_toio(devinfo->tcm + address, randbuf, BRCMF_RANDOM_SEED_LENGTH);
++	brcmf_pcie_copy_mem_todev(devinfo, address,
++				  randbuf, BRCMF_RANDOM_SEED_LENGTH);
+ }
+ 
+ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
+@@ -3289,8 +3308,8 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
+ 		return err;
+ 
+ 	brcmf_dbg(PCIE, "Download FW %s\n", devinfo->fw_name);
+-	memcpy_toio(devinfo->tcm + devinfo->ci->rambase,
+-		    (void *)fw->data, fw->size);
++	brcmf_pcie_copy_mem_todev(devinfo, devinfo->ci->rambase,
++				  (void *)fw->data, fw->size);
+ 
+ 	resetintr = get_unaligned_le32(fw->data);
+ 	release_firmware(fw);
+@@ -3310,7 +3329,8 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
+ 				devinfo->nvram_name, nvram_len);
+ 		address = devinfo->ci->rambase + devinfo->ci->ramsize -
+ 			  nvram_len;
+-		memcpy_toio(devinfo->tcm + address, nvram, nvram_len);
++		brcmf_pcie_copy_mem_todev(devinfo, address,
++					  nvram, nvram_len);
+ 		brcmf_fw_nvram_free(nvram);
+ 
+ 		if (devinfo->fwseed) {
+@@ -3326,8 +3346,8 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
+ 			brcmf_dbg(PCIE, "Download random seed\n");
+ 
+ 			address -= sizeof(footer);
+-			memcpy_toio(devinfo->tcm + address, &footer,
+-				    sizeof(footer));
++			brcmf_pcie_copy_mem_todev(devinfo, address,
++						  &footer, sizeof(footer));
+ 
+ 			address -= rand_len;
+ 			brcmf_pcie_provide_random_bytes(devinfo, address);
