@@ -1,0 +1,42 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] net: broadcom: add the SYSTEMPORT driver with flow offload
+
+Kconfig and Makefile entries of the driver for the SYSTEMPORT of the BCM63178,
+which sends offloaded flows through the SPE of the chip. The source is in the
+files/ directory of the target.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/ethernet/broadcom/Kconfig
++++ b/drivers/net/ethernet/broadcom/Kconfig
+@@ -81,6 +81,20 @@ config BCMBCA_SYSPORT
+ 	  Broadcom BCA SoCs. So far only the BCM47622 / BCM6755 is
+ 	  supported, including its shared GPHY / RGMII / MDIO control block.
+ 
++config BCMBCA_SYSPORT_SPE
++	bool "Broadcom BCM63178 SYSTEMPORT with flowtable offload"
++	depends on ARCH_BCMBCA && OF && HAS_DMA && NET_DSA=y
++	select PHYLINK
++	select BCMBCA_SYSPORT_FLOW_OFFLOAD
++	help
++	  Ethernet DMA of the BCM63178 family, such as the BCM6750, between the
++	  CPU and the switch inside the chip. This is the driver by Wadim
++	  Mueller with the BCM63178 support and the flowtable offload of
++	  https://github.com/negrusti/RAX50v2.
++
++config BCMBCA_SYSPORT_FLOW_OFFLOAD
++	bool
++
+ config BCMBCA_XRDP_ETH
+ 	tristate "Broadcom BCMBCA reduced XRDP Ethernet"
+ 	depends on ARCH_BCMBCA || COMPILE_TEST
+--- a/drivers/net/ethernet/broadcom/Makefile
++++ b/drivers/net/ethernet/broadcom/Makefile
+@@ -7,6 +7,7 @@ obj-$(CONFIG_B44) += b44.o
+ obj-$(CONFIG_BCM4908_ENET) += bcm4908_enet.o
+ obj-$(CONFIG_BCM63XX_ENET) += bcm63xx_enet.o
+ obj-$(CONFIG_BCMBCA_SYSPORT) += bcmbca_sysport.o
++obj-$(CONFIG_BCMBCA_SYSPORT_SPE) += bcmbca_sysport_spe.o
+ obj-$(CONFIG_BCMBCA_XRDP_ETH) += bcmbca-xrdp.o
+ bcmbca-xrdp-y := bcmbca_xrdp.o bcmbca_runner.o bcm6846_runner.o
+ obj-$(CONFIG_BCMBCA_XRDP_ETH_KUNIT_TEST) += bcmbca_xrdp_test.o

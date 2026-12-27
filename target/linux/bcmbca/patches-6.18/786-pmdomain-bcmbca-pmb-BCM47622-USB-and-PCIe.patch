@@ -1,0 +1,123 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] pmdomain: bcmbca-pmb: BCM47622: add USB and PCIe
+
+The domains of the USB host controllers and of PCIe. The PCIe SerDes has a
+power-down bit of its own, which has to be cleared after the zone is on.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/pmdomain/bcm/bcmbca-pmb.c
++++ b/drivers/pmdomain/bcm/bcmbca-pmb.c
+@@ -2,6 +2,7 @@
+ /* Broadcom BCM6846 BPCM power zones, accessed through the PMC3 PMB regmap. */
+ 
+ #include <linux/bits.h>
++#include <linux/delay.h>
+ #include <linux/mfd/bcmbca-pmb.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+@@ -25,6 +26,10 @@
+ #define BCM6846_ZONE_POWER_OFF		BIT(25)
+ #define BCM6846_ZONE_POWER_ON		BIT(26)
+ 
++/* Block control, in PMB words: the PCIe SerDes has a power-down bit in it */
++#define BCM47622_SR_CONTROL		5
++#define BCM47622_SR_PCIE_IDDQ		BIT(2)
++
+ struct bcmbca_pmb_power_block {
+ 	u8 bus;
+ 	u8 device;
+@@ -36,6 +41,7 @@ struct bcmbca_pmb_power_data {
+ 	const struct bcmbca_pmb_power_block *blocks;
+ 	unsigned int num_blocks;
+ 	unsigned int flags;
++	bool pcie_iddq;
+ };
+ 
+ struct bcmbca_pmb_power_variant {
+@@ -102,6 +108,8 @@ static const struct bcmbca_pmb_power_variant bcm6846_power_variant = {
+ };
+ 
+ static const struct bcmbca_pmb_power_block bcm47622_crypto[] = { { 0, 1, 1 } };
++static const struct bcmbca_pmb_power_block bcm47622_usb[] = { { 0, 4, 3 } };
++static const struct bcmbca_pmb_power_block bcm47622_pcie0[] = { { 1, 17, 1 } };
+ 
+ static const struct bcmbca_pmb_power_data bcm47622_domains[] = {
+ 	[BCM6755_PD_CRYPTO] = {
+@@ -109,6 +117,17 @@ static const struct bcmbca_pmb_power_data bcm47622_domains[] = {
+ 		.blocks = bcm47622_crypto,
+ 		.num_blocks = ARRAY_SIZE(bcm47622_crypto),
+ 	},
++	[BCM6755_PD_USB] = {
++		.name = "usb",
++		.blocks = bcm47622_usb,
++		.num_blocks = ARRAY_SIZE(bcm47622_usb),
++	},
++	[BCM6755_PD_PCIE0] = {
++		.name = "pcie0",
++		.blocks = bcm47622_pcie0,
++		.num_blocks = ARRAY_SIZE(bcm47622_pcie0),
++		.pcie_iddq = true,
++	},
+ };
+ 
+ static const struct bcmbca_pmb_power_variant bcm47622_power_variant = {
+@@ -140,6 +159,26 @@ static int bcmbca_pmb_zone_off(struct bcmbca_pmb_power_domain *pd,
+ 					value & BCM6846_ZONE_POWER_OFF, 10, 10000);
+ }
+ 
++/* Power down the SerDes of the PCIe port, or bring it back */
++static int bcmbca_pmb_pcie_iddq(struct bcmbca_pmb_power_domain *pd, bool down)
++{
++	const struct bcmbca_pmb_power_block *block = &pd->data->blocks[0];
++	int ret;
++
++	if (!pd->data->pcie_iddq)
++		return 0;
++
++	if (!down)
++		usleep_range(10000, 11000);
++	ret = regmap_write(pd->regmap,
++			   BCMBCA_PMB_REG(block->bus, block->device, BCM47622_SR_CONTROL),
++			   down ? BCM47622_SR_PCIE_IDDQ : 0);
++	if (!ret && down)
++		usleep_range(10000, 11000);
++
++	return ret;
++}
++
+ static int bcmbca_pmb_power_on(struct generic_pm_domain *genpd)
+ {
+ 	struct bcmbca_pmb_power_domain *pd = container_of(genpd, typeof(*pd), genpd);
+@@ -176,7 +215,7 @@ static int bcmbca_pmb_power_on(struct generic_pm_domain *genpd)
+ 				goto rollback;
+ 		}
+ 	}
+-	return 0;
++	return bcmbca_pmb_pcie_iddq(pd, false);
+ 
+ rollback:
+ 	dev_err(pd->dev, "%s power-up failed at bus %u device %u zone %u: %d\n",
+@@ -198,6 +237,10 @@ static int bcmbca_pmb_power_off(struct generic_pm_domain *genpd)
+ 	unsigned int i;
+ 	int ret;
+ 
++	ret = bcmbca_pmb_pcie_iddq(pd, true);
++	if (ret)
++		return ret;
++
+ 	/* Powering down zone zero powers down the whole block. */
+ 	for (i = data->num_blocks; i-- > 0;) {
+ 		ret = bcmbca_pmb_zone_off(pd, &data->blocks[i], 0);
+--- a/include/dt-bindings/power/brcm,bcm6755-pmb.h
++++ b/include/dt-bindings/power/brcm,bcm6755-pmb.h
+@@ -4,5 +4,9 @@
+ 
+ /* SPU crypto accelerator (bus 0, device 1, one zone) */
+ #define BCM6755_PD_CRYPTO	0
++/* USB host controllers (bus 0, device 4, three zones) */
++#define BCM6755_PD_USB		1
++/* PCIe controller and its SerDes (bus 1, device 17, one zone) */
++#define BCM6755_PD_PCIE0	2
+ 
+ #endif

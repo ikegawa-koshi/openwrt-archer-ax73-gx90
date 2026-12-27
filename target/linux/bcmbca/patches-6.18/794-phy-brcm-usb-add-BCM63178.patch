@@ -1,0 +1,150 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] phy: brcm-usb: add the BCM63178
+
+The USB block of the BCM63178 is the one of the BCM7445 with other control bits.
+The boot loader leaves the PLL of USB 2.0 as it has to be. Reset the EHCI and
+OHCI cores after the setup of the PHY, otherwise they report overcurrent.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/phy/broadcom/phy-brcm-usb-init.c
++++ b/drivers/phy/broadcom/phy-brcm-usb-init.c
+@@ -85,6 +85,7 @@
+ enum brcm_family_type {
+ 	BRCM_FAMILY_3390A0,
+ 	BRCM_FAMILY_4908,
++	BRCM_FAMILY_63178,
+ 	BRCM_FAMILY_7250B0,
+ 	BRCM_FAMILY_7271A0,
+ 	BRCM_FAMILY_7364A0,
+@@ -103,6 +104,7 @@ enum brcm_family_type {
+ static const char *family_names[BRCM_FAMILY_COUNT] = {
+ 	USB_BRCM_FAMILY(3390A0),
+ 	USB_BRCM_FAMILY(4908),
++	USB_BRCM_FAMILY(63178),
+ 	USB_BRCM_FAMILY(7250B0),
+ 	USB_BRCM_FAMILY(7271A0),
+ 	USB_BRCM_FAMILY(7364A0),
+@@ -224,6 +226,15 @@ usb_reg_bits_map_table[BRCM_FAMILY_COUNT][USB_CTRL_SELECTOR_COUNT] = {
+ 		[USB_CTRL_USB_PM_USB_PWRDN_SELECTOR] =
+ 			USB_CTRL_USB_PM_USB_PWRDN_MASK,
+ 	},
++	/* 63178 */
++	[BRCM_FAMILY_63178] = {
++		[USB_CTRL_SETUP_STRAP_IPP_SEL_SELECTOR] =
++			USB_CTRL_SETUP_STRAP_IPP_SEL_MASK,
++		[USB_CTRL_USB_PM_XHC_SOFT_RESETB_SELECTOR] =
++			USB_CTRL_USB_PM_XHC_SOFT_RESETB_MASK,
++		[USB_CTRL_USB_PM_USB_PWRDN_SELECTOR] =
++			USB_CTRL_USB_PM_USB_PWRDN_MASK,
++	},
+ 	/* 7250b0 */
+ 	[BRCM_FAMILY_7250B0] = {
+ 		[USB_CTRL_SETUP_SCB1_EN_SELECTOR] =
+@@ -607,6 +618,7 @@ static void brcmusb_usb3_pll_54mhz(struct brcm_usb_init_params *params)
+ 	switch (params->selected_family) {
+ 	case BRCM_FAMILY_3390A0:
+ 	case BRCM_FAMILY_4908:
++	case BRCM_FAMILY_63178:
+ 	case BRCM_FAMILY_7250B0:
+ 	case BRCM_FAMILY_7366C0:
+ 	case BRCM_FAMILY_74371A0:
+@@ -874,14 +886,17 @@ static void usb_init_common(struct brcm_usb_init_params *params)
+ 		USB_CTRL_SET_FAMILY(params, SETUP, SS_EHCI64BIT_EN);
+ 
+ 	/* Block auto PLL suspend by USB2 PHY (Sasi) */
+-	USB_CTRL_SET(ctrl, PLL_CTL, PLL_SUSPEND_EN);
++	if (params->selected_family != BRCM_FAMILY_63178)
++		USB_CTRL_SET(ctrl, PLL_CTL, PLL_SUSPEND_EN);
+ 
+ 	reg = brcm_usb_readl(USB_CTRL_REG(ctrl, SETUP));
+ 	if (params->selected_family == BRCM_FAMILY_7364A0)
+ 		/* Suppress overcurrent indication from USB30 ports for A0 */
+ 		reg |= USB_CTRL_MASK_FAMILY(params, SETUP, OC3_DISABLE);
+ 
+-	brcmusb_usb_phy_ldo_fix(ctrl);
++	/* The boot loader leaves the USB 2.0 PLL of the 63178 as it has to be */
++	if (params->selected_family != BRCM_FAMILY_63178)
++		brcmusb_usb_phy_ldo_fix(ctrl);
+ 	brcmusb_usb2_eye_fix(ctrl);
+ 
+ 	/*
+@@ -896,6 +911,20 @@ static void usb_init_common(struct brcm_usb_init_params *params)
+ 
+ 	brcmusb_memc_fix(params);
+ 
++	/* Reset the EHCI and OHCI cores after the setup of the PHY, for false
++	 * overcurrent indications
++	 */
++	if (params->selected_family == BRCM_FAMILY_63178) {
++		u32 pm = brcm_usb_readl(USB_CTRL_REG(ctrl, USB_PM));
++
++		brcm_usb_writel(pm & ~USB_CTRL_USB_PM_USB20_HC_RESETB_VAR_MASK,
++				USB_CTRL_REG(ctrl, USB_PM));
++		udelay(10);
++		brcm_usb_writel(pm | USB_CTRL_USB_PM_USB20_HC_RESETB_VAR_MASK,
++				USB_CTRL_REG(ctrl, USB_PM));
++		usleep_range(1000, 2000);
++	}
++
+ 	/* Workaround for false positive OC for 7439b2 in DRD/Device mode */
+ 	if ((params->family_id == 0x74390012) &&
+ 	    (params->supported_port_modes != USB_CTLR_MODE_HOST)) {
+@@ -1071,6 +1100,18 @@ void brcm_usb_dvr_init_4908(struct brcm_usb_init_params *params)
+ 	params->ops = &bcm7445_ops;
+ }
+ 
++void brcm_usb_dvr_init_63178(struct brcm_usb_init_params *params)
++{
++	int fam;
++
++	fam = BRCM_FAMILY_63178;
++	params->selected_family = fam;
++	params->usb_reg_bits_map =
++		&usb_reg_bits_map_table[fam][0];
++	params->family_name = family_names[fam];
++	params->ops = &bcm7445_ops;
++}
++
+ void brcm_usb_dvr_init_7445(struct brcm_usb_init_params *params)
+ {
+ 	int fam;
+--- a/drivers/phy/broadcom/phy-brcm-usb-init.h
++++ b/drivers/phy/broadcom/phy-brcm-usb-init.h
+@@ -74,6 +74,7 @@ struct  brcm_usb_init_params {
+ 
+ void brcm_usb_dvr_init_74110(struct brcm_usb_init_params *params);
+ void brcm_usb_dvr_init_4908(struct brcm_usb_init_params *params);
++void brcm_usb_dvr_init_63178(struct brcm_usb_init_params *params);
+ void brcm_usb_dvr_init_7445(struct brcm_usb_init_params *params);
+ void brcm_usb_dvr_init_7216(struct brcm_usb_init_params *params);
+ void brcm_usb_dvr_init_7211b0(struct brcm_usb_init_params *params);
+--- a/drivers/phy/broadcom/phy-brcm-usb.c
++++ b/drivers/phy/broadcom/phy-brcm-usb.c
+@@ -302,6 +302,15 @@ static const struct match_chip_info chip_info_4908 = {
+ 	},
+ };
+ 
++static const struct match_chip_info chip_info_63178 = {
++	.init_func = &brcm_usb_dvr_init_63178,
++	.required_regs = {
++		BRCM_REGS_CTRL,
++		BRCM_REGS_XHCI_EC,
++		-1,
++	},
++};
++
+ static const struct match_chip_info chip_info_7216 = {
+ 	.init_func = &brcm_usb_dvr_init_7216,
+ 	.required_regs = {
+@@ -343,6 +352,10 @@ static const struct of_device_id brcm_usb_dt_ids[] = {
+ 		.compatible = "brcm,bcm4908-usb-phy",
+ 		.data = &chip_info_4908,
+ 	},
++	{
++		.compatible = "brcm,bcm63178-usb-phy",
++		.data = &chip_info_63178,
++	},
+ 	{
+ 		.compatible = "brcm,bcm7216-usb-phy",
+ 		.data = &chip_info_7216,

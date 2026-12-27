@@ -1,0 +1,480 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] pmdomain: bcm-pmb: add the BCM63178
+
+The BCM63178 (BCM6750) has the third generation of the BPCM. Its PMB master has
+four sets of access registers with a mutex each, so that the PMC and the CPU do
+not share one, and the zones are at other offsets.
+
+Add the domains of PCIe, USB and the wireless core. The PCIe SerDes has a
+power-down bit of its own next to the zone. Report the temperature the firmware
+of the PMC measures as a hwmon sensor.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/pmdomain/bcm/bcm-pmb.c
++++ b/drivers/pmdomain/bcm/bcm-pmb.c
+@@ -5,7 +5,12 @@
+  */
+ 
+ #include <dt-bindings/soc/bcm-pmb.h>
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/hwmon.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -66,8 +71,38 @@
+ #define  BPCM_ZONE_FREQ_SCALAR_CONTROL			0x0c
+ #define  BPCM_ZONE_SIZE					0x10
+ 
++/* Third generation of the BPCM */
++#define BPCM_V3_SR_CONTROL				0x14
++#define  BPCM_V3_SR_CONTROL_PCIE_IDDQ			0x00000004
++#define BPCM_V3_ZONE0					0x80
++#define  BPCM_V3_ZONE_SIZE				0x20
++
++/*
++ * PMB master of the SoCs with the third generation of the BPCM: one
++ * configuration word and four sets of access registers ("keyholes"), so that
++ * the processors which use the bus do not share one. The first one belongs to
++ * the CPU that runs Linux.
++ */
++#define PMB_V3_CONFIG					0x00
++#define  PMB_V3_CONFIG_NUM_REGS				GENMASK(29, 20)	/* per device */
++#define PMB_V3_KEYHOLE0					0x10
++#define  PMB_V3_CTRL					0x00
++#define   PMB_V3_CTRL_START				BIT(31)
++#define   PMB_V3_CTRL_TIMEOUT				BIT(30)
++#define   PMB_V3_CTRL_SLAVE_ERR				BIT(29)
++#define   PMB_V3_CTRL_BUSY				BIT(28)
++#define   PMB_V3_CTRL_WRITE				BIT(24)
++#define   PMB_V3_CTRL_BUS				GENMASK(21, 20)
++#define   PMB_V3_CTRL_ADDR				GENMASK(19, 0)
++#define  PMB_V3_WR_DATA					0x04
++#define  PMB_V3_MUTEX					0x08	/* a read of 1 takes it */
++#define  PMB_V3_RD_DATA					0x0c
++
++struct bcm_pmb_soc_data;
++
+ struct bcm_pmb {
+ 	struct device *dev;
++	const struct bcm_pmb_soc_data *soc;
+ 	void __iomem *base;
+ 	spinlock_t lock;
+ 	bool little_endian;
+@@ -79,6 +114,17 @@ struct bcm_pmb_pd_data {
+ 	int id;
+ 	u8 bus;
+ 	u8 device;
++	/* BPCM v3: devices to power on after the first one, 0 ends the list */
++	u8 more_devices[3];
++};
++
++struct bcm_pmb_soc_data {
++	const struct bcm_pmb_pd_data *domains;
++	bool v3;
++	u16 zone0;
++	u16 zone_size;
++	/* BPCM of the monitor of voltages and temperature on bus 0, 0 = none */
++	u8 pvtmon;
+ };
+ 
+ struct bcm_pmb_pm_domain {
+@@ -87,6 +133,77 @@ struct bcm_pmb_pm_domain {
+ 	struct generic_pm_domain genpd;
+ };
+ 
++static int bcm_pmb_v3_op(struct bcm_pmb *pmb, int bus, u8 device, int offset,
++			 u32 op)
++{
++	void __iomem *keyhole = pmb->base + PMB_V3_KEYHOLE0;
++	u32 num_regs, ctrl;
++	int err;
++
++	num_regs = FIELD_GET(PMB_V3_CONFIG_NUM_REGS,
++			     readl(pmb->base + PMB_V3_CONFIG));
++
++	writel(PMB_V3_CTRL_START | op | FIELD_PREP(PMB_V3_CTRL_BUS, bus) |
++	       FIELD_PREP(PMB_V3_CTRL_ADDR, device * num_regs + (offset >> 2)),
++	       keyhole + PMB_V3_CTRL);
++
++	err = readl_poll_timeout_atomic(keyhole + PMB_V3_CTRL, ctrl,
++					!(ctrl & PMB_V3_CTRL_BUSY), 1, 1000);
++	if (err)
++		return err;
++	if (ctrl & PMB_V3_CTRL_TIMEOUT)
++		return -ETIMEDOUT;
++	if (ctrl & PMB_V3_CTRL_SLAVE_ERR)
++		return -EIO;
++
++	return 0;
++}
++
++static int bcm_pmb_v3_lock(struct bcm_pmb *pmb)
++{
++	u32 val;
++
++	return readl_poll_timeout_atomic(pmb->base + PMB_V3_KEYHOLE0 + PMB_V3_MUTEX,
++					 val, val & 1, 1, 1000);
++}
++
++static void bcm_pmb_v3_unlock(struct bcm_pmb *pmb)
++{
++	writel(1, pmb->base + PMB_V3_KEYHOLE0 + PMB_V3_MUTEX);
++}
++
++static int bcm_pmb_v3_rd(struct bcm_pmb *pmb, int bus, u8 device, int offset,
++			 u32 *val)
++{
++	int err;
++
++	err = bcm_pmb_v3_lock(pmb);
++	if (err)
++		return err;
++
++	err = bcm_pmb_v3_op(pmb, bus, device, offset, 0);
++	*val = readl(pmb->base + PMB_V3_KEYHOLE0 + PMB_V3_RD_DATA);
++	bcm_pmb_v3_unlock(pmb);
++
++	return err;
++}
++
++static int bcm_pmb_v3_wr(struct bcm_pmb *pmb, int bus, u8 device, int offset,
++			 u32 val)
++{
++	int err;
++
++	err = bcm_pmb_v3_lock(pmb);
++	if (err)
++		return err;
++
++	writel(val, pmb->base + PMB_V3_KEYHOLE0 + PMB_V3_WR_DATA);
++	err = bcm_pmb_v3_op(pmb, bus, device, offset, PMB_V3_CTRL_WRITE);
++	bcm_pmb_v3_unlock(pmb);
++
++	return err;
++}
++
+ static int bcm_pmb_bpcm_read(struct bcm_pmb *pmb, int bus, u8 device,
+ 			     int offset, u32 *val)
+ {
+@@ -95,7 +212,10 @@ static int bcm_pmb_bpcm_read(struct bcm_pmb *pmb, int bus, u8 device,
+ 	int err;
+ 
+ 	spin_lock_irqsave(&pmb->lock, flags);
+-	err = bpcm_rd(base, device, offset, val);
++	if (pmb->soc->v3)
++		err = bcm_pmb_v3_rd(pmb, bus, device, offset, val);
++	else
++		err = bpcm_rd(base, device, offset, val);
+ 	spin_unlock_irqrestore(&pmb->lock, flags);
+ 
+ 	if (!err)
+@@ -114,7 +234,10 @@ static int bcm_pmb_bpcm_write(struct bcm_pmb *pmb, int bus, u8 device,
+ 	val = pmb->little_endian ? cpu_to_le32(val) : cpu_to_be32(val);
+ 
+ 	spin_lock_irqsave(&pmb->lock, flags);
+-	err = bpcm_wr(base, device, offset, val);
++	if (pmb->soc->v3)
++		err = bcm_pmb_v3_wr(pmb, bus, device, offset, val);
++	else
++		err = bpcm_wr(base, device, offset, val);
+ 	spin_unlock_irqrestore(&pmb->lock, flags);
+ 
+ 	return err;
+@@ -127,7 +250,7 @@ static int bcm_pmb_power_off_zone(struct bcm_pmb *pmb, int bus, u8 device,
+ 	u32 val;
+ 	int err;
+ 
+-	offset = BPCM_ZONE0 + zone * BPCM_ZONE_SIZE + BPCM_ZONE_CONTROL;
++	offset = pmb->soc->zone0 + zone * pmb->soc->zone_size + BPCM_ZONE_CONTROL;
+ 
+ 	err = bcm_pmb_bpcm_read(pmb, bus, device, offset, &val);
+ 	if (err)
+@@ -148,7 +271,7 @@ static int bcm_pmb_power_on_zone(struct bcm_pmb *pmb, int bus, u8 device,
+ 	u32 val;
+ 	int err;
+ 
+-	offset = BPCM_ZONE0 + zone * BPCM_ZONE_SIZE + BPCM_ZONE_CONTROL;
++	offset = pmb->soc->zone0 + zone * pmb->soc->zone_size + BPCM_ZONE_CONTROL;
+ 
+ 	err = bcm_pmb_bpcm_read(pmb, bus, device, offset, &val);
+ 	if (err)
+@@ -174,7 +297,7 @@ static int bcm_pmb_power_off_device(struct bcm_pmb *pmb, int bus, u8 device)
+ 	int err;
+ 
+ 	/* Entire device can be powered off by powering off the 0th zone */
+-	offset = BPCM_ZONE0 + BPCM_ZONE_CONTROL;
++	offset = pmb->soc->zone0 + BPCM_ZONE_CONTROL;
+ 
+ 	err = bcm_pmb_bpcm_read(pmb, bus, device, offset, &val);
+ 	if (err)
+@@ -230,6 +353,93 @@ static int bcm_pmb_power_on_sata(struct bcm_pmb *pmb, int bus, u8 device)
+ 	return err;
+ }
+ 
++/* The PCIe SerDes has a power-down bit of its own, next to the zone */
++static int bcm_pmb_v3_power_on_pcie(struct bcm_pmb *pmb, int bus, u8 device)
++{
++	int err;
++
++	err = bcm_pmb_power_on_zone(pmb, bus, device, 0);
++	if (err)
++		return err;
++
++	usleep_range(10000, 11000);
++
++	return bcm_pmb_bpcm_write(pmb, bus, device, BPCM_V3_SR_CONTROL, 0);
++}
++
++static int bcm_pmb_v3_power_off_pcie(struct bcm_pmb *pmb, int bus, u8 device)
++{
++	int err;
++
++	err = bcm_pmb_bpcm_write(pmb, bus, device, BPCM_V3_SR_CONTROL,
++				 BPCM_V3_SR_CONTROL_PCIE_IDDQ);
++	if (err)
++		return err;
++
++	usleep_range(10000, 11000);
++
++	return bcm_pmb_power_off_zone(pmb, bus, device, 0);
++}
++
++static int bcm_pmb_v3_power_on_zones(struct bcm_pmb *pmb, int bus, u8 device)
++{
++	u32 caps, val;
++	int i, tries;
++	int err;
++
++	err = bcm_pmb_bpcm_read(pmb, bus, device, BPCM_CAPABILITIES, &caps);
++	if (err)
++		return err;
++
++	for (i = 0; i < (caps & BPCM_CAP_NUM_ZONES); i++) {
++		int offset = pmb->soc->zone0 + i * pmb->soc->zone_size + BPCM_ZONE_CONTROL;
++
++		err = bcm_pmb_power_on_zone(pmb, bus, device, i);
++		if (err)
++			return err;
++
++		for (tries = 0; tries < 1000; tries++) {
++			err = bcm_pmb_bpcm_read(pmb, bus, device, offset, &val);
++			if (err)
++				return err;
++			if (val & BPCM_ZONE_CONTROL_PWR_ON_STATE)
++				break;
++			usleep_range(10, 20);
++		}
++		dev_dbg(pmb->dev, "bus %d device %u zone %d: control 0x%08x after %d tries\n",
++			bus, device, i, val, tries);
++		if (tries == 1000)
++			return -ETIMEDOUT;
++	}
++
++	return 0;
++}
++
++static int bcm_pmb_v3_power_on_wlan_device(struct bcm_pmb *pmb, int bus, u8 device)
++{
++	int err;
++
++	err = bcm_pmb_v3_power_on_zones(pmb, bus, device);
++	if (err)
++		return err;
++
++	/* Release the soft resets of the block */
++	return bcm_pmb_bpcm_write(pmb, bus, device, BPCM_V3_SR_CONTROL, 0);
++}
++
++/* The MAC and the two halves of the PHY are devices of their own */
++static int bcm_pmb_v3_power_on_wlan(struct bcm_pmb *pmb, const struct bcm_pmb_pd_data *data)
++{
++	int err;
++	int i;
++
++	err = bcm_pmb_v3_power_on_wlan_device(pmb, data->bus, data->device);
++	for (i = 0; !err && i < ARRAY_SIZE(data->more_devices) && data->more_devices[i]; i++)
++		err = bcm_pmb_v3_power_on_wlan_device(pmb, data->bus, data->more_devices[i]);
++
++	return err;
++}
++
+ static int bcm_pmb_power_on(struct generic_pm_domain *genpd)
+ {
+ 	struct bcm_pmb_pm_domain *pd = container_of(genpd, struct bcm_pmb_pm_domain, genpd);
+@@ -240,11 +450,17 @@ static int bcm_pmb_power_on(struct generic_pm_domain *genpd)
+ 	case BCM_PMB_PCIE0:
+ 	case BCM_PMB_PCIE1:
+ 	case BCM_PMB_PCIE2:
++		if (pmb->soc->v3)
++			return bcm_pmb_v3_power_on_pcie(pmb, data->bus, data->device);
+ 		return bcm_pmb_power_on_zone(pmb, data->bus, data->device, 0);
+ 	case BCM_PMB_HOST_USB:
++		if (pmb->soc->v3)
++			return bcm_pmb_v3_power_on_zones(pmb, data->bus, data->device);
+ 		return bcm_pmb_power_on_device(pmb, data->bus, data->device);
+ 	case BCM_PMB_SATA:
+ 		return bcm_pmb_power_on_sata(pmb, data->bus, data->device);
++	case BCM_PMB_WLAN0:
++		return bcm_pmb_v3_power_on_wlan(pmb, data);
+ 	default:
+ 		dev_err(pmb->dev, "unsupported device id: %d\n", data->id);
+ 		return -EINVAL;
+@@ -261,15 +477,71 @@ static int bcm_pmb_power_off(struct generic_pm_domain *genpd)
+ 	case BCM_PMB_PCIE0:
+ 	case BCM_PMB_PCIE1:
+ 	case BCM_PMB_PCIE2:
++		if (pmb->soc->v3)
++			return bcm_pmb_v3_power_off_pcie(pmb, data->bus, data->device);
+ 		return bcm_pmb_power_off_zone(pmb, data->bus, data->device, 0);
+ 	case BCM_PMB_HOST_USB:
+ 		return bcm_pmb_power_off_device(pmb, data->bus, data->device);
++	case BCM_PMB_WLAN0:
++		/* Left on: the way down goes through the firmware of the PMC */
++		return -EBUSY;
+ 	default:
+ 		dev_err(pmb->dev, "unsupported device id: %d\n", data->id);
+ 		return -EINVAL;
+ 	}
+ }
+ 
++/* The firmware of the PMC, which the boot loader starts, keeps the monitor
++ * running for its own use: only read the last result.
++ */
++#define BPCM_PVTMON_TEMP				0x60
++#define  BPCM_PVTMON_VALID				BIT(18)
++#define  BPCM_PVTMON_VALUE				GENMASK(9, 0)
++
++static umode_t bcm_pmb_hwmon_is_visible(const void *data, enum hwmon_sensor_types type,
++					u32 attr, int channel)
++{
++	return type == hwmon_temp && attr == hwmon_temp_input ? 0444 : 0;
++}
++
++static int bcm_pmb_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++			      u32 attr, int channel, long *temp)
++{
++	struct bcm_pmb *pmb = dev_get_drvdata(dev);
++	int tries;
++	u32 val;
++	int err;
++
++	for (tries = 0; tries < 10; tries++) {
++		err = bcm_pmb_bpcm_read(pmb, 0, pmb->soc->pvtmon,
++					BPCM_PVTMON_TEMP, &val);
++		if (err)
++			return err;
++		if (val & BPCM_PVTMON_VALID) {
++			*temp = (41335000 - 49055 * (long)FIELD_GET(BPCM_PVTMON_VALUE, val)) / 100;
++			return 0;
++		}
++		usleep_range(1000, 2000);
++	}
++
++	return -ENODATA;
++}
++
++static const struct hwmon_ops bcm_pmb_hwmon_ops = {
++	.is_visible = bcm_pmb_hwmon_is_visible,
++	.read = bcm_pmb_hwmon_read,
++};
++
++static const struct hwmon_channel_info * const bcm_pmb_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
++	NULL
++};
++
++static const struct hwmon_chip_info bcm_pmb_hwmon_chip_info = {
++	.ops = &bcm_pmb_hwmon_ops,
++	.info = bcm_pmb_hwmon_info,
++};
++
+ static int bcm_pmb_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -293,10 +565,12 @@ static int bcm_pmb_probe(struct platform_device *pdev)
+ 
+ 	pmb->little_endian = !of_device_is_big_endian(dev->of_node);
+ 
+-	table = of_device_get_match_data(dev);
+-	if (!table)
++	pmb->soc = of_device_get_match_data(dev);
++	if (!pmb->soc)
+ 		return -EINVAL;
+ 
++	table = pmb->soc->domains;
++
+ 	max_id = 0;
+ 	for (e = table; e->name; e++)
+ 		max_id = max(max_id, e->id);
+@@ -330,6 +604,16 @@ static int bcm_pmb_probe(struct platform_device *pdev)
+ 		return err;
+ 	}
+ 
++	if (IS_REACHABLE(CONFIG_HWMON) && pmb->soc->pvtmon) {
++		struct device *hwmon;
++
++		hwmon = devm_hwmon_device_register_with_info(dev, "soc", pmb,
++							     &bcm_pmb_hwmon_chip_info,
++							     NULL);
++		if (IS_ERR(hwmon))
++			dev_warn(dev, "no temperature sensor: %pe\n", hwmon);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -346,9 +630,38 @@ static const struct bcm_pmb_pd_data bcm_pmb_bcm63138_data[] = {
+ 	{ },
+ };
+ 
++static const struct bcm_pmb_pd_data bcm_pmb_bcm63178_data[] = {
++	{ .name = "pcie0", .id = BCM_PMB_PCIE0, .bus = 1, .device = 6, },
++	{ .name = "usb", .id = BCM_PMB_HOST_USB, .bus = 0, .device = 5, },
++	{ .name = "wlan0", .id = BCM_PMB_WLAN0, .bus = 0, .device = 11,
++	  .more_devices = { 9, 10 }, },
++	{ },
++};
++
++static const struct bcm_pmb_soc_data bcm_pmb_bcm4908_soc = {
++	.domains = bcm_pmb_bcm4908_data,
++	.zone0 = BPCM_ZONE0,
++	.zone_size = BPCM_ZONE_SIZE,
++};
++
++static const struct bcm_pmb_soc_data bcm_pmb_bcm63138_soc = {
++	.domains = bcm_pmb_bcm63138_data,
++	.zone0 = BPCM_ZONE0,
++	.zone_size = BPCM_ZONE_SIZE,
++};
++
++static const struct bcm_pmb_soc_data bcm_pmb_bcm63178_soc = {
++	.domains = bcm_pmb_bcm63178_data,
++	.v3 = true,
++	.zone0 = BPCM_V3_ZONE0,
++	.zone_size = BPCM_V3_ZONE_SIZE,
++	.pvtmon = 3,
++};
++
+ static const struct of_device_id bcm_pmb_of_match[] = {
+-	{ .compatible = "brcm,bcm4908-pmb", .data = &bcm_pmb_bcm4908_data, },
+-	{ .compatible = "brcm,bcm63138-pmb", .data = &bcm_pmb_bcm63138_data, },
++	{ .compatible = "brcm,bcm4908-pmb", .data = &bcm_pmb_bcm4908_soc, },
++	{ .compatible = "brcm,bcm63138-pmb", .data = &bcm_pmb_bcm63138_soc, },
++	{ .compatible = "brcm,bcm63178-pmb", .data = &bcm_pmb_bcm63178_soc, },
+ 	{ },
+ };
+ 
+--- a/include/dt-bindings/soc/bcm-pmb.h
++++ b/include/dt-bindings/soc/bcm-pmb.h
+@@ -8,5 +8,6 @@
+ #define BCM_PMB_PCIE2				0x03
+ #define BCM_PMB_HOST_USB			0x04
+ #define BCM_PMB_SATA				0x05
++#define BCM_PMB_WLAN0				0x06
+ 
+ #endif

@@ -1,0 +1,178 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] PCI: brcmstb: add the BCM63178
+
+The PCIe core of the BCM63178 is of revision 3.23. The power domain resets it,
+there is no reset bit for the bridge. A level-1 interrupt controller between the
+core and the GIC masks everything after a reset. Combine inbound writes and wait
+for the reply of the bus to them, as the vendor's driver does.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -66,8 +66,10 @@
+ #define PCIE_MISC_MISC_CTRL				0x4008
+ #define  PCIE_MISC_MISC_CTRL_PCIE_RCB_64B_MODE_MASK	0x80
+ #define  PCIE_MISC_MISC_CTRL_PCIE_RCB_MPS_MODE_MASK	0x400
++#define  PCIE_MISC_MISC_CTRL_PCIE_IN_WR_COMBINE_MASK	0x800
+ #define  PCIE_MISC_MISC_CTRL_SCB_ACCESS_EN_MASK		0x1000
+ #define  PCIE_MISC_MISC_CTRL_CFG_READ_UR_MODE_MASK	0x2000
++#define  PCIE_MISC_MISC_CTRL_BURST_ALIGN_MASK		0xe0000	/* HW rev >= 3.10 */
+ #define  PCIE_MISC_MISC_CTRL_MAX_BURST_SIZE_MASK	0x300000
+ 
+ #define  PCIE_MISC_MISC_CTRL_SCB0_SIZE_MASK		0xf8000000
+@@ -142,6 +144,9 @@
+ 	  (PCIE_MISC_HARD_PCIE_HARD_DEBUG_CLKREQ_DEBUG_ENABLE_MASK | \
+ 	   PCIE_MISC_HARD_PCIE_HARD_DEBUG_L1SS_ENABLE_MASK)
+ 
++#define PCIE_MISC_UBUS_CTRL					0x40a4
++#define  PCIE_MISC_UBUS_CTRL_WR_WITH_REPLY_MASK			0x4000
++
+ #define PCIE_MISC_UBUS_BAR1_CONFIG_REMAP			0x40ac
+ #define  PCIE_MISC_UBUS_BAR1_CONFIG_REMAP_ACCESS_EN_MASK	BIT(0)
+ #define PCIE_MISC_UBUS_BAR4_CONFIG_REMAP			0x410c
+@@ -154,6 +159,14 @@
+ #define  MSI_INT_MASK_SET		0x10
+ #define  MSI_INT_MASK_CLR		0x14
+ 
++/*
++ * The cores in the broadband SoCs have a level-1 interrupt controller between
++ * their interrupt blocks and the GIC. A reset masks everything in it.
++ */
++#define PCIE_CPU_INTR1_MASK_CLR				0x940c
++#define  PCIE_CPU_INTR1_INTX_MASK			GENMASK(4, 1)
++#define  PCIE_CPU_INTR1_MSI_MASK			BIT(9)
++
+ #define  PCIE_RGR1_SW_INIT_1_PERST_MASK			0x1
+ #define  PCIE_RGR1_SW_INIT_1_PERST_SHIFT		0x0
+ 
+@@ -228,6 +241,7 @@ enum pcie_soc_base {
+ 	GENERIC,
+ 	BCM2711,
+ 	BCM4908,
++	BCM63178,
+ 	BCM7278,
+ 	BCM7425,
+ 	BCM7435,
+@@ -791,6 +805,15 @@ static int brcm_pcie_bridge_sw_init_set_7278(struct brcm_pcie *pcie, u32 val)
+ 	return 0;
+ }
+ 
++/*
++ * There is no reset bit for the bridge, the power domain resets the core as a
++ * whole. The register with that bit in the other SoCs is an interrupt mask.
++ */
++static int brcm_pcie_bridge_sw_init_set_63178(struct brcm_pcie *pcie, u32 val)
++{
++	return 0;
++}
++
+ static int brcm_pcie_perst_set_4908(struct brcm_pcie *pcie, u32 val)
+ {
+ 	int ret;
+@@ -865,6 +888,28 @@ static int brcm_pcie_post_setup_bcm2712(struct brcm_pcie *pcie)
+ 	return 0;
+ }
+ 
++static int brcm_pcie_post_setup_bcm63178(struct brcm_pcie *pcie)
++{
++	void __iomem *base = pcie->base;
++	u32 tmp;
++
++	/* Combine inbound writes and align the bursts to 64 bytes */
++	tmp = readl(base + PCIE_MISC_MISC_CTRL);
++	u32p_replace_bits(&tmp, 1, PCIE_MISC_MISC_CTRL_PCIE_IN_WR_COMBINE_MASK);
++	u32p_replace_bits(&tmp, 4, PCIE_MISC_MISC_CTRL_BURST_ALIGN_MASK);
++	writel(tmp, base + PCIE_MISC_MISC_CTRL);
++
++	/* Wait for the reply of the bus to a burst write */
++	tmp = readl(base + PCIE_MISC_UBUS_CTRL);
++	u32p_replace_bits(&tmp, 1, PCIE_MISC_UBUS_CTRL_WR_WITH_REPLY_MASK);
++	writel(tmp, base + PCIE_MISC_UBUS_CTRL);
++
++	writel(PCIE_CPU_INTR1_INTX_MASK | PCIE_CPU_INTR1_MSI_MASK,
++	       base + PCIE_CPU_INTR1_MASK_CLR);
++
++	return 0;
++}
++
+ static void add_inbound_win(struct inbound_win *b, u8 *count, u64 size,
+ 			    u64 cpu_addr, u64 pci_offset)
+ {
+@@ -1053,10 +1098,11 @@ static void set_inbound_win_registers(struct brcm_pcie *pcie,
+ 		/*
+ 		 * Most STB chips:
+ 		 *     Do nothing.
+-		 * 7712:
++		 * 7712 and 63178:
+ 		 *     All of their BARs need to be set.
+ 		 */
+-		if (pcie->cfg->soc_base == BCM7712) {
++		if (pcie->cfg->soc_base == BCM7712 ||
++		    pcie->cfg->soc_base == BCM63178) {
+ 			/* BUS remap register settings */
+ 			reg_offset = brcm_ubus_reg_offset(i);
+ 			tmp = lower_32_bits(cpu_addr) & ~0xfff;
+@@ -1085,7 +1131,8 @@ static int brcm_pcie_setup(struct brcm_pcie *pcie)
+ 		return ret;
+ 
+ 	/* Ensure that PERST# is asserted; some bootloaders may deassert it. */
+-	if (pcie->cfg->soc_base == BCM2711) {
++	if (pcie->cfg->soc_base == BCM2711 ||
++	    pcie->cfg->soc_base == BCM63178) {
+ 		ret = pcie->cfg->perst_set(pcie, 1);
+ 		if (ret) {
+ 			pcie->cfg->bridge_sw_init_set(pcie, 0);
+@@ -1112,12 +1159,15 @@ static int brcm_pcie_setup(struct brcm_pcie *pcie)
+ 	/*
+ 	 * SCB_MAX_BURST_SIZE is a two bit field.  For GENERIC chips it
+ 	 * is encoded as 0=128, 1=256, 2=512, 3=Rsvd, for BCM7278 it
+-	 * is encoded as 0=Rsvd, 1=128, 2=256, 3=512.
++	 * is encoded as 0=Rsvd, 1=128, 2=256, 3=512. For BCM63178 it
++	 * is encoded as 0=64, 1=128.
+ 	 */
+ 	if (is_bmips(pcie))
+ 		burst = 0x1; /* 256 bytes */
+ 	else if (pcie->cfg->soc_base == BCM2711)
+ 		burst = 0x0; /* 128 bytes */
++	else if (pcie->cfg->soc_base == BCM63178)
++		burst = 0x1; /* 128 bytes */
+ 	else if (pcie->cfg->soc_base == BCM7278)
+ 		burst = 0x3; /* 512 bytes */
+ 	else
+@@ -1266,8 +1316,9 @@ static void brcm_extend_rbus_timeout(struct brcm_pcie *pcie)
+ 	const unsigned int REG_OFFSET = PCIE_RGR1_SW_INIT_1(pcie) - 8;
+ 	u32 timeout_us = 4000000; /* 4 seconds, our setting for L1SS */
+ 
+-	/* 7712 does not have this (RGR1) timer */
+-	if (pcie->cfg->soc_base == BCM7712)
++	/* 7712 and 63178 do not have this (RGR1) timer */
++	if (pcie->cfg->soc_base == BCM7712 ||
++	    pcie->cfg->soc_base == BCM63178)
+ 		return;
+ 
+ 	/* Each unit in timeout register is 1/216,000,000 seconds */
+@@ -1790,6 +1841,15 @@ static const struct pcie_cfg_data bcm4908_cfg = {
+ 	.num_inbound_wins = 3,
+ };
+ 
++static const struct pcie_cfg_data bcm63178_cfg = {
++	.offsets	= pcie_offsets,
++	.soc_base	= BCM63178,
++	.perst_set	= brcm_pcie_perst_set_7278,
++	.bridge_sw_init_set = brcm_pcie_bridge_sw_init_set_63178,
++	.post_setup	= brcm_pcie_post_setup_bcm63178,
++	.num_inbound_wins = 3,
++};
++
+ static const struct pcie_cfg_data bcm7278_cfg = {
+ 	.offsets	= pcie_offsets_bcm7278,
+ 	.soc_base	= BCM7278,
+@@ -1835,6 +1895,7 @@ static const struct of_device_id brcm_pcie_match[] = {
+ 	{ .compatible = "brcm,bcm2711-pcie", .data = &bcm2711_cfg },
+ 	{ .compatible = "brcm,bcm2712-pcie", .data = &bcm2712_cfg },
+ 	{ .compatible = "brcm,bcm4908-pcie", .data = &bcm4908_cfg },
++	{ .compatible = "brcm,bcm63178-pcie", .data = &bcm63178_cfg },
+ 	{ .compatible = "brcm,bcm7211-pcie", .data = &generic_cfg },
+ 	{ .compatible = "brcm,bcm7216-pcie", .data = &bcm7216_cfg },
+ 	{ .compatible = "brcm,bcm7278-pcie", .data = &bcm7278_cfg },

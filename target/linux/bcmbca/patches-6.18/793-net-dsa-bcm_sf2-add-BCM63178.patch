@@ -1,0 +1,251 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] net: dsa: bcm_sf2: add the BCM63178
+
+The switch core is the one of the BCM7278, without an interrupt line and without
+the flow control block. The driver of the PHYs powers down the five of them.
+
+The flow control thresholds are per egress queue and shared by all ports, in a
+set for each place a frame enters the switch. The driver wrote them for another
+layout, which left queues that drop most of a fast stream to a slower port. Set
+them, and the thresholds of the ACB, for the 512 pages of this switch.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/dsa/bcm_sf2.c
++++ b/drivers/net/dsa/bcm_sf2.c
+@@ -330,15 +330,16 @@ static int bcm_sf2_port_setup(struct dsa_switch *ds, int port,
+ 	if (port == priv->moca_port)
+ 		bcm_sf2_port_intr_enable(priv, port);
+ 
+-	/* Set per-queue pause threshold to 32 */
+-	core_writel(priv, 32, CORE_TXQ_THD_PAUSE_QN_PORT(port));
++	/* Set per-queue pause threshold to 32, see bcm_sf2_txq_thresholds() */
++	if (!priv->txq_pause_thd)
++		core_writel(priv, 32, CORE_TXQ_THD_PAUSE_QN_PORT(port));
+ 
+-	/* Set ACB threshold to 24 */
++	/* Set ACB threshold to 24, or what the switch needs */
+ 	for (i = 0; i < SF2_NUM_EGRESS_QUEUES; i++) {
+ 		reg = acb_readl(priv, ACB_QUEUE_CFG(port *
+ 						    SF2_NUM_EGRESS_QUEUES + i));
+ 		reg &= ~XOFF_THRESHOLD_MASK;
+-		reg |= 24;
++		reg |= priv->acb_xoff ?: 24;
+ 		acb_writel(priv, reg, ACB_QUEUE_CFG(port *
+ 						    SF2_NUM_EGRESS_QUEUES + i));
+ 	}
+@@ -545,6 +546,9 @@ static void bcm_sf2_crossbar_setup(struct bcm_sf2_priv *priv)
+ 
+ static void bcm_sf2_intr_disable(struct bcm_sf2_priv *priv)
+ {
++	if (!priv->intrl2_0)
++		return;
++
+ 	intrl2_0_mask_set(priv, 0xffffffff);
+ 	intrl2_0_writel(priv, 0xffffffff, INTRL2_CPU_CLEAR);
+ 	intrl2_1_mask_set(priv, 0xffffffff);
+@@ -942,11 +946,45 @@ static void bcm_sf2_enable_acb(struct dsa_switch *ds)
+ 	reg = acb_readl(priv, ACB_CONTROL);
+ 	reg |= (ACB_FLUSH_MASK << ACB_FLUSH_SHIFT);
+ 	acb_writel(priv, reg, ACB_CONTROL);
+-	reg &= ~(ACB_FLUSH_MASK << ACB_FLUSH_SHIFT);
+-	reg |= ACB_EN | ACB_ALGORITHM;
++	reg &= ~(ACB_FLUSH_MASK << ACB_FLUSH_SHIFT | ACB_ALGORITHM);
++	reg |= ACB_EN;
++	if (!priv->acb_xoff)
++		reg |= ACB_ALGORITHM;
++	else
++		acb_writel(priv, ACB_TOTAL_XON_HYST(6) | ACB_XON_HYST(4),
++			   ACB_XON_THRESHOLD);
+ 	acb_writel(priv, reg, ACB_CONTROL);
+ }
+ 
++/* These switches have the flow control thresholds per egress queue and shared
++ * by all ports, in sets chosen by where a frame enters the switch: page 0x0B
++ * for the frames received on the user ports and page 0x0D for the frames sent
++ * by the CPU on port 8 (IMP0). A queue over its pause threshold drops what a
++ * port without flow control sends to it. Resume 32 pages below each level, the
++ * drop thresholds keep their defaults.
++ */
++static void bcm_sf2_txq_thresholds(struct bcm_sf2_priv *priv)
++{
++	static const u32 pages[] = { CORE_FC_LAN_TXQ, CORE_FC_IMP0_TXQ };
++	unsigned int i, q;
++
++	if (!priv->txq_pause_thd)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(pages); i++) {
++		for (q = 0; q < SF2_NUM_EGRESS_QUEUES; q++) {
++			core_writel(priv, priv->txq_pause_thd,
++				    pages[i] + FC_TXQ_THD_PAUSE(q));
++			core_writel(priv, priv->txq_pause_thd - 32,
++				    pages[i] + FC_TXQ_THD_HYST(q));
++			core_writel(priv, priv->total_pause_thd,
++				    pages[i] + FC_TOTAL_THD_PAUSE(q));
++			core_writel(priv, priv->total_pause_thd - 32,
++				    pages[i] + FC_TOTAL_THD_HYST(q));
++		}
++	}
++}
++
+ static int bcm_sf2_sw_suspend(struct dsa_switch *ds)
+ {
+ 	struct bcm_sf2_priv *priv = bcm_sf2_to_priv(ds);
+@@ -1078,6 +1116,7 @@ static int bcm_sf2_sw_setup(struct dsa_switch *ds)
+ 
+ 	b53_configure_vlan(ds);
+ 	bcm_sf2_enable_acb(ds);
++	bcm_sf2_txq_thresholds(priv);
+ 
+ 	ret = b53_enable_mcast_snooping(priv->dev);
+ 	if (ret)
+@@ -1276,6 +1315,12 @@ struct bcm_sf2_of_data {
+ 	unsigned int num_cfp_rules;
+ 	unsigned int num_crossbar_int_ports;
+ 	unsigned int num_crossbar_ext_bits;
++	bool no_intr;	/* no interrupts and no flow control block */
++	/* flow control thresholds in pages of 256 bytes, 0 = other layout */
++	u16 txq_pause_thd;
++	u16 total_pause_thd;
++	/* ACB XOFF threshold in pages, with algorithm 1 as the vendor uses it */
++	u16 acb_xoff;
+ };
+ 
+ static const u16 bcm_sf2_4908_reg_offsets[] = {
+@@ -1354,7 +1399,36 @@ static const struct bcm_sf2_of_data bcm_sf2_7278_data = {
+ 	.num_cfp_rules	= 128,
+ };
+ 
++static const u16 bcm_sf2_63178_reg_offsets[] = {
++	[REG_SWITCH_CNTRL]	= 0x00,
++	[REG_SWITCH_STATUS]	= 0x04,
++	[REG_DIR_DATA_WRITE]	= 0x08,
++	[REG_DIR_DATA_READ]	= 0x0c,
++	[REG_SWITCH_REVISION]	= 0x10,
++	[REG_PHY_REVISION]	= 0x14,
++	[REG_SPHY_CNTRL]	= 0x24,
++	[REG_LED_0_CNTRL]	= 0x40,
++	[REG_LED_1_CNTRL]	= 0x4c,
++	[REG_LED_2_CNTRL]	= 0x58,
++};
++
++/* The switch core is the one of the BCM7278 */
++static const struct bcm_sf2_of_data bcm_sf2_63178_data = {
++	.type		= BCM7278_DEVICE_ID,
++	.core_reg_align	= 1,
++	.reg_offsets	= bcm_sf2_63178_reg_offsets,
++	.num_cfp_rules	= 128,
++	.no_intr	= true,
++	/* 512 pages in all, total drop thresholds of 423 to 503 */
++	.txq_pause_thd	= 320,
++	.total_pause_thd = 400,
++	.acb_xoff	= 32,
++};
++
+ static const struct of_device_id bcm_sf2_of_match[] = {
++	{ .compatible = "brcm,bcm63178-switch",
++	  .data = &bcm_sf2_63178_data
++	},
+ 	{ .compatible = "brcm,bcm4908-switch",
+ 	  .data = &bcm_sf2_4908_data
+ 	},
+@@ -1417,6 +1491,9 @@ static int bcm_sf2_sw_probe(struct platform_device *pdev)
+ 	priv->num_cfp_rules = data->num_cfp_rules;
+ 	priv->num_crossbar_int_ports = data->num_crossbar_int_ports;
+ 	priv->num_crossbar_ext_bits = data->num_crossbar_ext_bits;
++	priv->txq_pause_thd = data->txq_pause_thd;
++	priv->total_pause_thd = data->total_pause_thd;
++	priv->acb_xoff = data->acb_xoff;
+ 
+ 	priv->rcdev = devm_reset_control_get_optional_exclusive(&pdev->dev,
+ 								"switch");
+@@ -1463,7 +1540,15 @@ static int bcm_sf2_sw_probe(struct platform_device *pdev)
+ 
+ 	base = &priv->core;
+ 	for (i = 0; i < BCM_SF2_REGS_NUM; i++) {
+-		*base = devm_platform_ioremap_resource(pdev, i);
++		if (!data->no_intr) {
++			*base = devm_platform_ioremap_resource(pdev, i);
++		} else if (platform_get_resource_byname(pdev, IORESOURCE_MEM,
++							reg_names[i])) {
++			*base = devm_platform_ioremap_resource_byname(pdev, reg_names[i]);
++		} else {
++			base++;
++			continue;
++		}
+ 		if (IS_ERR(*base)) {
+ 			pr_err("unable to find register: %s\n", reg_names[i]);
+ 			return PTR_ERR(*base);
+@@ -1505,7 +1590,9 @@ static int bcm_sf2_sw_probe(struct platform_device *pdev)
+ 		goto out_clk_mdiv;
+ 	}
+ 
+-	bcm_sf2_gphy_enable_set(priv->dev->ds, false);
++	/* The single PHY is one of five here, its own driver powers it down */
++	if (!data->no_intr)
++		bcm_sf2_gphy_enable_set(priv->dev->ds, false);
+ 
+ 	ret = bcm_sf2_cfp_rst(priv);
+ 	if (ret) {
+@@ -1516,6 +1603,9 @@ static int bcm_sf2_sw_probe(struct platform_device *pdev)
+ 	/* Disable all interrupts and request them */
+ 	bcm_sf2_intr_disable(priv);
+ 
++	if (data->no_intr)
++		goto no_intr;
++
+ 	ret = devm_request_irq(&pdev->dev, priv->irq0, bcm_sf2_switch_0_isr, 0,
+ 			       "switch_0", ds);
+ 	if (ret < 0) {
+@@ -1530,6 +1620,7 @@ static int bcm_sf2_sw_probe(struct platform_device *pdev)
+ 		goto out_mdio;
+ 	}
+ 
++no_intr:
+ 	/* Reset the MIB counters */
+ 	reg = core_readl(priv, CORE_GMNCFGCFG);
+ 	reg |= RST_MIB_CNT;
+--- a/drivers/net/dsa/bcm_sf2.h
++++ b/drivers/net/dsa/bcm_sf2.h
+@@ -76,6 +76,9 @@ struct bcm_sf2_priv {
+ 	unsigned int			num_cfp_rules;
+ 	unsigned int			num_crossbar_int_ports;
+ 	unsigned int			num_crossbar_ext_bits;
++	u16				txq_pause_thd;
++	u16				total_pause_thd;
++	u16				acb_xoff;
+ 
+ 	/* spinlock protecting access to the indirect registers */
+ 	spinlock_t			indir_lock;
+--- a/drivers/net/dsa/bcm_sf2_regs.h
++++ b/drivers/net/dsa/bcm_sf2_regs.h
+@@ -182,6 +182,10 @@ enum bcm_sf2_reg_offs {
+ #define  ACB_FLUSH_SHIFT		2
+ #define  ACB_FLUSH_MASK			0x3
+ 
++#define ACB_XON_THRESHOLD		0x04
++#define  ACB_XON_HYST(x)		(x)
++#define  ACB_TOTAL_XON_HYST(x)		((x) << 11)
++
+ #define ACB_QUEUE_0_CFG			0x08
+ #define  XOFF_THRESHOLD_MASK		0x7ff
+ #define  XON_EN				(1 << 11)
+@@ -322,6 +326,17 @@ enum bcm_sf2_reg_offs {
+ #define CORE_TXQ_THD_PAUSE_QN_PORT(x)	(CORE_TXQ_THD_PAUSE_QN_PORT_0 + \
+ 					(x) * 0x8)
+ 
++/* Flow control pages with per egress queue thresholds, shared by all ports,
++ * in 256-byte buffer pages: 0x0B for frames received on the user ports, 0x0D
++ * for frames sent by the CPU (IMP0)
++ */
++#define CORE_FC_LAN_TXQ			0x2c00
++#define CORE_FC_IMP0_TXQ		0x3400
++#define  FC_TXQ_THD_HYST(q)		(0x040 + (q) * 0x8)
++#define  FC_TXQ_THD_PAUSE(q)		(0x080 + (q) * 0x8)
++#define  FC_TOTAL_THD_HYST(q)		(0x100 + (q) * 0x8)
++#define  FC_TOTAL_THD_PAUSE(q)		(0x140 + (q) * 0x8)
++
+ #define CORE_DEFAULT_1Q_TAG_P(x)	(0xd040 + ((x) * 8))
+ #define  CFI_SHIFT			12
+ #define  PRI_SHIFT			13

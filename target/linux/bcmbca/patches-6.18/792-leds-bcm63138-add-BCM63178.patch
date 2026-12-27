@@ -1,0 +1,248 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] leds: bcm63138: add the BCM63178
+
+The LED controller of the BCM63178 has its registers at other offsets and a set
+of configuration registers for each LED, with eight levels of brightness and
+seven flash rates.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/leds/blink/leds-bcm63138.c
++++ b/drivers/leds/blink/leds-bcm63138.c
+@@ -2,11 +2,13 @@
+ /*
+  * Copyright (C) 2021 Rafał Miłecki <rafal@milecki.pl>
+  */
++#include <linux/bitfield.h>
+ #include <linux/bits.h>
+ #include <linux/cleanup.h>
+ #include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/leds.h>
++#include <linux/math.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/pinctrl/consumer.h>
+@@ -49,8 +51,34 @@
+ #define BCM63138_FLASH_P_LED_OUT_STATUS			0xd4
+ #define BCM63138_FLASH_S_LED_OUT_STATUS			0xd8
+ 
++/*
++ * The LED controller of the BCM63178 and the BCM47622 has its registers at
++ * other offsets and a set of configuration registers for each LED.
++ */
++#define BCM63178_HW_LED_EN				0x04
++#define BCM63178_SERIAL_LED_SHIFT_SEL			0x08
++#define BCM63178_SW_DATA				0x10
++#define BCM63178_PARALLEL_LED_POLARITY			0x18
++#define BCM63178_CHANNEL_ACTIVATE			0x1c
++#define BCM63178_LED_CFG(pin)				(0x20 + (pin) * 0x10)
++#define  BCM63178_LED_CFG_FLASH_RATE			GENMASK(5, 3)
++#define  BCM63178_LED_CFG_BRIGHT			GENMASK(13, 6)	/* 0x80 = 100% */
++
++#define BCM63178_MAX_BRIGHTNESS				8
++
++struct bcm63138_leds_soc {
++	u16 hw_led_en;
++	u16 serial_led_shift_sel;
++	u16 sw_data;
++	u16 parallel_led_polarity;
++	u8 max_brightness;
++	bool led_cfg;		/* configuration registers for each LED */
++	u16 flash_ms[8];	/* on and off time of each flash rate, 0 = none */
++};
++
+ struct bcm63138_leds {
+ 	struct device *dev;
++	const struct bcm63138_leds_soc *soc;
+ 	void __iomem *base;
+ 	spinlock_t lock;
+ };
+@@ -90,6 +118,13 @@ static void bcm63138_leds_update_bits(struct bcm63138_leds *leds,
+  * Helpers
+  */
+ 
++static void bcm63178_leds_set_cfg(struct bcm63138_leds *leds,
++				  struct bcm63138_led *led, u32 mask, u32 val)
++{
++	bcm63138_leds_update_bits(leds, BCM63178_LED_CFG(led->pin), mask, val);
++	bcm63138_leds_write(leds, BCM63178_CHANNEL_ACTIVATE, BIT(led->pin));
++}
++
+ static void bcm63138_leds_set_flash_rate(struct bcm63138_leds *leds,
+ 					 struct bcm63138_led *led,
+ 					 u8 value)
+@@ -97,6 +132,12 @@ static void bcm63138_leds_set_flash_rate(struct bcm63138_leds *leds,
+ 	int reg_offset = (led->pin >> fls((BCM63138_LEDS_PER_REG - 1))) * 4;
+ 	int shift = (led->pin & (BCM63138_LEDS_PER_REG - 1)) * BCM63138_LED_BITS;
+ 
++	if (leds->soc->led_cfg) {
++		bcm63178_leds_set_cfg(leds, led, BCM63178_LED_CFG_FLASH_RATE,
++				      FIELD_PREP(BCM63178_LED_CFG_FLASH_RATE, value));
++		return;
++	}
++
+ 	bcm63138_leds_update_bits(leds, BCM63138_FLASH_RATE_CTRL1 + reg_offset,
+ 				  BCM63138_LED_MASK << shift, value << shift);
+ }
+@@ -108,6 +149,12 @@ static void bcm63138_leds_set_bright(struct bcm63138_leds *leds,
+ 	int reg_offset = (led->pin >> fls((BCM63138_LEDS_PER_REG - 1))) * 4;
+ 	int shift = (led->pin & (BCM63138_LEDS_PER_REG - 1)) * BCM63138_LED_BITS;
+ 
++	if (leds->soc->led_cfg) {
++		bcm63178_leds_set_cfg(leds, led, BCM63178_LED_CFG_BRIGHT,
++				      FIELD_PREP(BCM63178_LED_CFG_BRIGHT, value << 4));
++		return;
++	}
++
+ 	bcm63138_leds_update_bits(leds, BCM63138_BRIGHT_CTRL1 + reg_offset,
+ 				  BCM63138_LED_MASK << shift, value << shift);
+ }
+@@ -118,7 +165,7 @@ static void bcm63138_leds_enable_led(struct bcm63138_leds *leds,
+ {
+ 	u32 bit = BIT(led->pin);
+ 
+-	bcm63138_leds_update_bits(leds, BCM63138_SW_DATA, bit, value ? bit : 0);
++	bcm63138_leds_update_bits(leds, leds->soc->sw_data, bit, value ? bit : 0);
+ }
+ 
+ /*
+@@ -146,11 +193,12 @@ static int bcm63138_leds_blink_set(struct led_classdev *led_cdev,
+ {
+ 	struct bcm63138_led *led = container_of(led_cdev, struct bcm63138_led, cdev);
+ 	struct bcm63138_leds *leds = led->leds;
++	const u16 *flash_ms = leds->soc->flash_ms;
+ 	u8 value;
+ 
+ 	if (!*delay_on && !*delay_off) {
+-		*delay_on = 640;
+-		*delay_off = 640;
++		*delay_on = flash_ms[6];
++		*delay_off = flash_ms[6];
+ 	}
+ 
+ 	if (*delay_on != *delay_off) {
+@@ -158,23 +206,12 @@ static int bcm63138_leds_blink_set(struct led_classdev *led_cdev,
+ 		return -EINVAL;
+ 	}
+ 
+-	switch (*delay_on) {
+-	case 1152 ... 1408: /* 1280 ms ± 10% */
+-		value = 0x7;
+-		break;
+-	case 576 ... 704: /* 640 ms ± 10% */
+-		value = 0x6;
+-		break;
+-	case 288 ... 352: /* 320 ms ± 10% */
+-		value = 0x5;
+-		break;
+-	case 126 ... 154: /* 140 ms ± 10% */
+-		value = 0x4;
+-		break;
+-	case 59 ... 72: /* 65 ms ± 10% */
+-		value = 0x3;
+-		break;
+-	default:
++	/* The hardware rates are far apart, accept them within 10% */
++	for (value = 7; value; value--)
++		if (flash_ms[value] &&
++		    abs_diff(*delay_on, (unsigned long)flash_ms[value]) <= flash_ms[value] / 10)
++			break;
++	if (!value) {
+ 		dev_dbg(led_cdev->dev, "Blinking delay value %lu is unsupported\n",
+ 			*delay_on);
+ 		return -EINVAL;
+@@ -182,7 +219,7 @@ static int bcm63138_leds_blink_set(struct led_classdev *led_cdev,
+ 
+ 	guard(spinlock_irqsave)(&leds->lock);
+ 
+-	bcm63138_leds_enable_led(leds, led, BCM63138_MAX_BRIGHTNESS);
++	bcm63138_leds_enable_led(leds, led, leds->soc->max_brightness);
+ 	bcm63138_leds_set_flash_rate(leds, led, value);
+ 
+ 	return 0;
+@@ -224,7 +261,7 @@ static void bcm63138_leds_create_led(struct bcm63138_leds *leds,
+ 
+ 	led->active_low = of_property_read_bool(np, "active-low");
+ 
+-	led->cdev.max_brightness = BCM63138_MAX_BRIGHTNESS;
++	led->cdev.max_brightness = leds->soc->max_brightness;
+ 	led->cdev.brightness_set = bcm63138_leds_brightness_set;
+ 	led->cdev.blink_set = bcm63138_leds_blink_set;
+ 
+@@ -241,9 +278,9 @@ static void bcm63138_leds_create_led(struct bcm63138_leds *leds,
+ 	}
+ 
+ 	bit = BIT(led->pin);
+-	bcm63138_leds_update_bits(leds, BCM63138_PARALLEL_LED_POLARITY, bit,
++	bcm63138_leds_update_bits(leds, leds->soc->parallel_led_polarity, bit,
+ 				  led->active_low ? 0 : bit);
+-	bcm63138_leds_update_bits(leds, BCM63138_HW_LED_EN, bit, 0);
++	bcm63138_leds_update_bits(leds, leds->soc->hw_led_en, bit, 0);
+ 	bcm63138_leds_set_flash_rate(leds, led, 0);
+ 	bcm63138_leds_enable_led(leds, led, led->cdev.brightness);
+ 
+@@ -265,6 +302,7 @@ static int bcm63138_leds_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	leds->dev = dev;
++	leds->soc = of_device_get_match_data(dev);
+ 
+ 	leds->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(leds->base))
+@@ -274,16 +312,18 @@ static int bcm63138_leds_probe(struct platform_device *pdev)
+ 
+ 	/* If this property is not present, we use boot defaults */
+ 	if (!of_property_read_u32(np, "brcm,serial-shift-bits", &shift_bits)) {
+-		bcm63138_leds_write(leds, BCM63138_SERIAL_LED_SHIFT_SEL,
++		bcm63138_leds_write(leds, leds->soc->serial_led_shift_sel,
+ 				    GENMASK(shift_bits - 1, 0));
+ 	}
+ 
+-	bcm63138_leds_write(leds, BCM63138_GLB_CTRL,
+-			    BCM63138_GLB_CTRL_SERIAL_LED_DATA_PPOL |
+-			    BCM63138_GLB_CTRL_SERIAL_LED_EN_POL);
+-	bcm63138_leds_write(leds, BCM63138_HW_LED_EN, 0);
+-	bcm63138_leds_write(leds, BCM63138_SERIAL_LED_POLARITY, 0);
+-	bcm63138_leds_write(leds, BCM63138_PARALLEL_LED_POLARITY, 0);
++	if (!leds->soc->led_cfg) {
++		bcm63138_leds_write(leds, BCM63138_GLB_CTRL,
++				    BCM63138_GLB_CTRL_SERIAL_LED_DATA_PPOL |
++				    BCM63138_GLB_CTRL_SERIAL_LED_EN_POL);
++		bcm63138_leds_write(leds, BCM63138_SERIAL_LED_POLARITY, 0);
++	}
++	bcm63138_leds_write(leds, leds->soc->hw_led_en, 0);
++	bcm63138_leds_write(leds, leds->soc->parallel_led_polarity, 0);
+ 
+ 	for_each_available_child_of_node_scoped(np, child) {
+ 		bcm63138_leds_create_led(leds, child);
+@@ -292,8 +332,28 @@ static int bcm63138_leds_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++static const struct bcm63138_leds_soc bcm63138_leds_soc = {
++	.hw_led_en = BCM63138_HW_LED_EN,
++	.serial_led_shift_sel = BCM63138_SERIAL_LED_SHIFT_SEL,
++	.sw_data = BCM63138_SW_DATA,
++	.parallel_led_polarity = BCM63138_PARALLEL_LED_POLARITY,
++	.max_brightness = BCM63138_MAX_BRIGHTNESS,
++	.flash_ms = { [3] = 65, [4] = 140, [5] = 320, [6] = 640, [7] = 1280 },
++};
++
++static const struct bcm63138_leds_soc bcm63178_leds_soc = {
++	.hw_led_en = BCM63178_HW_LED_EN,
++	.serial_led_shift_sel = BCM63178_SERIAL_LED_SHIFT_SEL,
++	.sw_data = BCM63178_SW_DATA,
++	.parallel_led_polarity = BCM63178_PARALLEL_LED_POLARITY,
++	.max_brightness = BCM63178_MAX_BRIGHTNESS,
++	.led_cfg = true,
++	.flash_ms = { 0, 26, 52, 105, 210, 420, 840, 1680 },
++};
++
+ static const struct of_device_id bcm63138_leds_of_match_table[] = {
+-	{ .compatible = "brcm,bcm63138-leds", },
++	{ .compatible = "brcm,bcm63138-leds", .data = &bcm63138_leds_soc },
++	{ .compatible = "brcm,bcm63178-leds", .data = &bcm63178_leds_soc },
+ 	{ },
+ };
+ 
