@@ -25,6 +25,7 @@ tplink,archer-ax73-v1)
 	ucidef_set_led_netdev "wan" "WAN" "wan:blue" "wan" "link tx rx"
 	ucidef_set_led_netdev "lan" "LAN" "lan" "br-lan" "link tx rx"
 	ucidef_set_led_netdev "wlan5g" "WLAN 5 GHz" "wlan5g" "phy0-ap0" "link tx rx"
+	ucidef_set_led_netdev "wlan2g" "WLAN 2.4 GHz" "wlan2g" "phy1-ap0" "link tx rx"
 	;;
 esac
 

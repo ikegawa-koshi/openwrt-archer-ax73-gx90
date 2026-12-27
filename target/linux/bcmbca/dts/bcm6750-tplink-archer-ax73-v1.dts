@@ -170,6 +170,11 @@
 	status = "okay";
 };
 
+/* The 2.4 GHz radio in the SoC */
+&wlan0 {
+	status = "okay";
+};
+
 &usb_phy {
 	/* The power switch is on with a high level, overcurrent is active low */
 	brcm,ipp = <0>;

@@ -1,26 +1,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Put the MAC address and the factory's calibration of this unit into the board
-# data (NVRAM) of the BCM43684. After mount_root, so that the file lands in the
-# overlay; brcmfmac reads it later, once the init script fwload-pending has given
-# it the firmware.
+# data (NVRAM) of the radios. After mount_root, so that the files land in the
+# overlay. brcmfmac (BCM43684) reads its file once the init script fwload-pending
+# has given it the firmware, b67 (radio inside the SoC) when it is loaded.
 
+# File, model and radio number in the calibration, and how far the MAC address of
+# the radio is from the one of the router
 tplink_wifi_nvram() {
-	local board="$(board_name)" file mac model radio offset tmp=/tmp/tplink-wifi
+	local file="/lib/firmware/$1" model="$2" radio="$3" offset="$4"
+	local mac tmp=/tmp/tplink-wifi
 
-	case "$board" in
-	tplink,archer-ax73-v1)
-		model=5400 radio=0 offset=3
-		;;
-	tplink,archer-gx90-v1)
-		model=6600 radio=2 offset=3
-		;;
-	*)
-		return 0
-		;;
-	esac
-
-	file="/lib/firmware/brcm/brcmfmac43684-pcie.$board.txt"
 	[ -f "$file" ] || return 0
 	mac="$(tplink_base_mac)" || return 0
 	{
@@ -41,7 +31,16 @@ tplink_wifi() {
 		. /lib/functions.sh
 		. /lib/functions/system.sh
 		. /lib/functions/tplink-bca.sh
-		tplink_wifi_nvram
+		board="$(board_name)"
+		case "$board" in
+		tplink,archer-ax73-v1)
+			tplink_wifi_nvram "brcm/brcmfmac43684-pcie.$board.txt" 5400 0 3
+			tplink_wifi_nvram "b67/$board-2g.txt" 5400 1 2
+			;;
+		tplink,archer-gx90-v1)
+			tplink_wifi_nvram "brcm/brcmfmac43684-pcie.$board.txt" 6600 2 3
+			;;
+		esac
 	)
 }
 
