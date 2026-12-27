@@ -43,8 +43,8 @@ channel 36 at 80 MHz, the GX90 on channel 100. WPA3 and many clients were not tr
 and radar detection on the AX73.
 
 **Channels of the GX90:** a filter on the board keeps channels 36 to 64 out of this radio, they belong to the second
-one, which has no driver yet. All channels it has need radar detection. In Europe the radio listens for one minute
-before it starts at 80 MHz on channel 100, and for ten minutes at 160 MHz, because of the weather radars.
+one, which has no driver yet. Channels 100 to 144 need radar detection. In Europe the radio listens for one minute before
+it starts at 80 MHz on channel 100, and for ten minutes at 160 MHz, because of the weather radars.
 
 **2.4 GHz:** the radio in the BCM6750 needs the free driver `b67`, which is being written in
 [b43-next](https://github.com/aleferri/b43-next). It already runs on the AX73, but only at a short range. It is not in

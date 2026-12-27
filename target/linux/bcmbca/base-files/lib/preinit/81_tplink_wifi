@@ -12,6 +12,9 @@ tplink_wifi_nvram() {
 	tplink,archer-ax73-v1)
 		model=5400 radio=0 offset=3
 		;;
+	tplink,archer-gx90-v1)
+		model=6600 radio=2 offset=3
+		;;
 	*)
 		return 0
 		;;

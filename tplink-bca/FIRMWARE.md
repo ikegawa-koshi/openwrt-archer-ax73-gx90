@@ -31,7 +31,7 @@ tplink-bca/scripts/extract-firmware.py --gx90 "gx90v1-up-ver1-2-3-P1[20250603-re
 	--raxe500 RAXE500-V1.2.14.114_2.0.67.zip --be900v2-gpl GPL_Archer_BE900v2
 ```
 
-On the AX73 the calibration of your own router comes from its flash (`tp_data`, which is only read), every time OpenWrt
-starts. The GX90 has the default one for now.
+The calibration of your own router comes from its flash (`tp_data`, which is only read), every time OpenWrt starts from
+the flash. Started from RAM it has the default one.
 
 An image you build contains these files. No licence to pass them on is known, so please do not share images.
