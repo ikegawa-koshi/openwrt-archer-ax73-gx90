@@ -3,7 +3,7 @@
 BOARDNAME:=Cortex-A7, hard float (BCM6755)
 CPU_TYPE:=cortex-a7
 CPU_SUBTYPE:=neon-vfpv4
-FEATURES+=fpu pci squashfs usb
+FEATURES+=fpu pci separate_ramdisk squashfs usb
 KERNELNAME:=Image
 DEFAULT_PACKAGES+=kmod-leds-gpio
 

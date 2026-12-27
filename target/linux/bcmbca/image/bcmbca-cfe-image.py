@@ -12,7 +12,8 @@ Subcommands:
             two pureUBI firmware slots, such as the BCM47622
   slot-ubi  UBI image of one such firmware slot (with ubinize)
   jffs2     JFFS2 boot partition of the TP-Link boards
-  ram-elf   kernel for the "r" command of CFE, which starts it from RAM
+  ram-elf   kernel, DTB and initramfs in one file for the "r" command of CFE,
+            which starts it from RAM
 
 Record list (METADATA volumes and the boot files)
 -------------------------------------------------
@@ -94,6 +95,21 @@ DTB_ADDR = 0x8000
 DTB_MAX = 0x7800
 
 JFFS2_FIRST = "1-openwrt"
+
+# Place of the initramfs in a ram-elf image, above CFE and what it reserves
+INITRD_ADDR = 0x05000000
+
+# Entry code of a ram-elf image. CFE leaves the MMU and the caches off.
+RAM_START = struct.pack(
+    "<8I",
+    0xf10c01c0,         # cpsid aif
+    0xe3a00000,         # mov   r0, #0
+    0xee070f15,         # mcr   p15, 0, r0, c7, c5, 0   I-cache invalidate
+    0xf57ff04f,         # dsb   sy
+    0xf57ff06f,         # isb   sy
+    0xe3e01000,         # mvn   r1, #0                  no machine number
+    0xe59f2000,         # ldr   r2, [pc, #0]            DTB
+    0xe59ff000)         # ldr   pc, [pc, #0]            kernel
 
 
 def crc(data):
@@ -242,28 +258,99 @@ def jffs2(args):
                        check=True)
 
 
+def fdt_set_initrd(dtb, start, end):
+    """Add linux,initrd-start and linux,initrd-end to the /chosen node."""
+    magic, _, ofs_struct, ofs_strings, ofs_rsv, version = struct.unpack_from(">6I", dtb)
+    if magic != 0xd00dfeed or version < 17:
+        raise ValueError("not a device tree blob")
+    boot_cpu, strings_size, struct_size = struct.unpack_from(">3I", dtb, 28)
+    body = dtb[ofs_struct:ofs_struct + struct_size]
+    strings = dtb[ofs_strings:ofs_strings + strings_size]
+    pos = depth = 0
+    while True:
+        token, = struct.unpack_from(">I", body, pos)
+        pos += 4
+        if token == 1:                                  # FDT_BEGIN_NODE
+            nul = body.index(b"\0", pos)
+            name, pos = body[pos:nul], (nul + 4) & ~3
+            depth += 1
+            if depth == 2 and name == b"chosen":
+                break
+        elif token == 2:                                # FDT_END_NODE
+            depth -= 1
+        elif token == 3:                                # FDT_PROP
+            pos += 8 + ((struct.unpack_from(">I", body, pos)[0] + 3) & ~3)
+        elif token != 4:                                # not FDT_NOP
+            raise ValueError("the device tree has no /chosen node")
+    props = b""
+    for name, value in ("linux,initrd-start", start), ("linux,initrd-end", end):
+        props += struct.pack(">4I", 3, 4, len(strings), value)
+        strings += name.encode() + b"\0"
+    body = body[:pos] + props + body[pos:]
+    rsv_end = ofs_rsv
+    while any(dtb[rsv_end:rsv_end + 16]):
+        rsv_end += 16
+    rsv = dtb[ofs_rsv:rsv_end + 16]
+    ofs_struct = 40 + len(rsv)
+    ofs_strings = ofs_struct + len(body)
+    return struct.pack(">10I", magic, ofs_strings + len(strings), ofs_struct,
+                       ofs_strings, 40, 17, 16, boot_cpu, len(strings),
+                       len(body)) + rsv + body + strings
+
+
 def ram_elf(args):
-    """Give the segments of a kernel ELF their physical addresses."""
-    elf = bytearray(args.elf.read_bytes())
+    """Put kernel, DTB and initramfs into one ELF with physical addresses."""
+    elf = args.elf.read_bytes()
     _, entry = elf_load_entry(elf)
     phoff = struct.unpack_from("<I", elf, 28)[0]
     phentsize, phnum = struct.unpack_from("<HH", elf, 42)
-    end = 0
+    segments = []
     for i in range(phnum):
-        ofs = phoff + i * phentsize
-        p_type, _, p_vaddr, _, _, p_memsz = struct.unpack_from("<6I", elf, ofs)
+        p_type, ofs, _, p_paddr, filesz, memsz = struct.unpack_from(
+            "<6I", elf, phoff + i * phentsize)
         if p_type != 1:                                 # not PT_LOAD
-            struct.pack_into("<I", elf, ofs, 0)
             continue
-        phys = p_vaddr & 0xfffffff
+        # The linker script gives the load address as a virtual one too. It is
+        # not p_vaddr: the exception vectors run at another address.
+        phys = p_paddr & 0xfffffff
         if phys < 2 * DTB_ADDR:
             raise ValueError(f"kernel segment at {phys:#x} overlaps the DTB")
-        end = max(end, phys + p_memsz)
-        struct.pack_into("<II", elf, ofs + 8, phys, phys)
-    if end > CFE_RAM_BASE:
-        raise ValueError(f"kernel ends at {end:#x}, CFE RAM is at {CFE_RAM_BASE:#x}")
-    struct.pack_into("<I", elf, 24, entry & 0xfffffff)
-    args.output.write_bytes(elf)
+        segments.append((phys, elf[ofs:ofs + filesz], memsz))
+    entry &= 0xfffffff
+
+    if args.dtb:
+        dtb = args.dtb.read_bytes()
+        if args.initrd:
+            initrd = args.initrd.read_bytes()
+            segments.append((INITRD_ADDR, initrd, len(initrd)))
+            dtb = fdt_set_initrd(dtb, INITRD_ADDR, INITRD_ADDR + len(initrd))
+        # Behind the kernel and its BSS: the entry code, the two addresses it
+        # loads and the DTB, 8 bytes aligned
+        start = max(phys + memsz for phys, _, memsz in segments
+                    if phys < CFE_RAM_BASE) + 0xfff & ~0xfff
+        code = RAM_START + struct.pack("<2I", start + len(RAM_START) + 8, entry)
+        segments.append((start, code + dtb, len(code) + len(dtb)))
+        entry = start
+
+    segments.sort()
+    for phys, _, memsz in segments:
+        if phys < CFE_RAM_BASE < phys + memsz:
+            raise ValueError(f"a segment ends at {phys + memsz:#x}, "
+                             f"CFE RAM is at {CFE_RAM_BASE:#x}")
+    ofs = 0x1000
+    headers = data = b""
+    for phys, content, memsz in segments:
+        headers += struct.pack("<8I", 1, ofs, phys, phys, len(content), memsz,
+                               7, 0x1000)
+        content += bytes(-len(content) % 0x1000)
+        data += content
+        ofs += len(content)
+    # CFE wants a section table, behind the segments an empty one does
+    ident = b"\x7fELF\x01\x01\x01" + bytes(9)
+    header = ident + struct.pack("<HHIIIIIHHHHHH", 2, 40, 1, entry, 52, ofs,
+                                 0x05000200, 52, 32, len(segments), 40, 1, 0)
+    args.output.write_bytes((header + headers).ljust(0x1000, b"\0") + data
+                            + bytes(40))
 
 
 def slot_ubi(args):
@@ -348,6 +435,10 @@ def main():
     p.set_defaults(func=jffs2)
     p = commands.add_parser("ram-elf", help="kernel to start from RAM")
     p.add_argument("--elf", type=Path, required=True, help="kernel ELF")
+    p.add_argument("--dtb", type=Path, help="device tree blob; without it load "
+                   "one with the \"ldt\" command before")
+    p.add_argument("--initrd", type=Path, help="initramfs that is not in the "
+                   "kernel, needs --dtb")
     p.add_argument("-o", "--output", type=Path, required=True)
     p.set_defaults(func=ram_elf)
     args = parser.parse_args()

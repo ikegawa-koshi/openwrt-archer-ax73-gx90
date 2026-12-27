@@ -65,9 +65,13 @@ define Build/cfe-jffs2
 	mv $@.new $@
 endef
 
-# Kernel with the initramfs, for the "r" command of CFE
+# Kernel, DTB and initramfs in one file for the "r" command of CFE. There is no
+# room for the initramfs in the kernel: that has to end below CFE, at 15 MiB.
 define Build/cfe-ram-elf
-	$(CFE_IMAGE) ram-elf --elf $(KDIR)/vmlinux-initramfs.elf -o $@
+	$(CFE_IMAGE) ram-elf --elf $(KDIR)/vmlinux.elf \
+		--dtb $(KDIR)/image-$(DEVICE_DTS).dtb \
+		--initrd $(KDIR)/initrd$(if $(TARGET_PER_DEVICE_ROOTFS),.$(ROOTFS_ID/$(DEVICE_NAME))).cpio$(strip $(call Build/initrd_compression)) \
+		-o $@
 endef
 
 define Device/Default

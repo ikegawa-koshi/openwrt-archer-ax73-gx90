@@ -53,9 +53,6 @@ define Device/tplink-bca
   PAGESIZE := 2048
   IMAGES := sysupgrade.bin
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  # "r" does not load a DTB, the CFE command "ldt" does that before it
-  ARTIFACTS := board.dtb
-  ARTIFACT/board.dtb := append-dtb
   # Higher than any number the vendor's firmware has reached
   CFE_SEQUENCE := 900
 endef
@@ -69,7 +66,7 @@ define Device/tplink_archer-ax73-v1
   # cferam.000 of the firmware 1.3.6 Build 20240407 (EU)
   CFE_RAM_SHA256 := 467c47330efc615856d5ae84139ed7559a6a709a40b336626c25f264122b3a13
   DEVICE_PACKAGES := bcm43684-firmware iwinfo kmod-nft-offload kmod-usb-ohci \
-	kmod-usb2 kmod-usb3 kmod-usb-ledtrig-usbport wpad-mbedtls
+	kmod-usb2 kmod-usb3 kmod-usb-ledtrig-usbport wireless-regdb wpad-mbedtls
 endef
 TARGET_DEVICES += tplink_archer-ax73-v1
 
