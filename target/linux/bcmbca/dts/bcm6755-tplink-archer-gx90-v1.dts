@@ -242,6 +242,25 @@
 	brcm,clkreq-mode = "safe";
 	aspm-no-l0s;
 	status = "okay";
+
+	pcie@0,0 {
+		device_type = "pci";
+		reg = <0x00000 0x0 0x0 0x0 0x0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		bus-range = <0x01 0x01>;
+		ranges;
+
+		/*
+		 * A filter on the board keeps the lower channels out: the first
+		 * 5 GHz radio, in the SoC, has them.
+		 */
+		wifi@0,0 {
+			compatible = "pci14e4,aaa4";
+			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			ieee80211-freq-limit = <5470000 5875000>;
+		};
+	};
 };
 
 /* A USB 3.0 and a USB 2.0 socket */
