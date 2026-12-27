@@ -8,7 +8,7 @@
 #define SPE_FT_ENC_H
 
 #define SPE_FT_BUCKETS		4096
-#define SPE_FT_IP_OFF		18	/* 12 MAC bytes + 4-byte brcm tag + EtherType */
+#define SPE_FT_L2_MAX		16	/* 12 MAC bytes + 4-byte brcm tag */
 #define SPE_FT_MAX_WORDS	17
 
 struct spe_ft_rule {
@@ -63,26 +63,43 @@ static inline u32 spe_ft_hash(u32 w0, u32 w1, u32 w2, u32 w3)
 
 #define SPE_W_REPLACE(byte, v)	(0x43800000 | ((byte) / 2) << 16 | (v))
 
-/* Build the SPE command words for a flow. Returns the word count. */
-static int spe_ft_encode(const struct spe_ft_rule *r, __be32 *out)
+/*
+ * L2 header of a flow on the way out, up to the EtherType: the MAC addresses,
+ * and the Broadcom tag if the frame goes to a port of a switch. Returns its
+ * length.
+ */
+static unsigned int spe_ft_l2(const struct spe_ft_rule *r, bool tag, u8 *l2)
 {
-	u32 w[SPE_FT_MAX_WORDS], ip = 0, l4 = 0;
-	unsigned int n = 0, i, l4csum;
-	bool nat = false;
-	u8 l2[12];
-
 	memcpy(l2, r->da, ETH_ALEN);
 	memcpy(l2 + ETH_ALEN, r->sa, ETH_ALEN);
-	for (i = 0; i < 12; i += 2)
-		w[n++] = SPE_W_REPLACE(i, l2[i] << 8 | l2[i + 1]);
-	w[n++] = SPE_W_REPLACE(12, 0x2000);		/* brcm egress tag, opcode 1 */
-	w[n++] = SPE_W_REPLACE(14, BIT(r->out_port));
+	if (!tag)
+		return 2 * ETH_ALEN;
+	put_unaligned_be16(0x2000, l2 + 12);	/* brcm egress tag, opcode 1 */
+	put_unaligned_be16(BIT(r->out_port), l2 + 14);
+	return 2 * ETH_ALEN + 4;
+}
+
+/*
+ * Build the SPE command words for a flow whose frame begins at the given offset
+ * and has an L2 header of l2_len bytes in front of the EtherType. Returns the
+ * word count.
+ */
+static int spe_ft_encode(const struct spe_ft_rule *r, const u8 *l2,
+			 unsigned int l2_len, unsigned int start, __be32 *out)
+{
+	u32 w[SPE_FT_MAX_WORDS], ip = 0, l4 = 0;
+	unsigned int ip_off = start + l2_len + 2;
+	unsigned int n = 0, i, l4csum;
+	bool nat = false;
+
+	for (i = 0; i < l2_len; i += 2)
+		w[n++] = SPE_W_REPLACE(start + i, l2[i] << 8 | l2[i + 1]);
 	if (r->saddr != r->new_saddr || r->sport != r->new_sport) {
 		u32 a = be32_to_cpu(r->new_saddr);
 
-		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 12, a >> 16);
-		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 14, a & 0xffff);
-		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 20, be16_to_cpu(r->new_sport));
+		w[n++] = SPE_W_REPLACE(ip_off + 12, a >> 16);
+		w[n++] = SPE_W_REPLACE(ip_off + 14, a & 0xffff);
+		w[n++] = SPE_W_REPLACE(ip_off + 20, be16_to_cpu(r->new_sport));
 		ip += spe_ft_csum32(r->saddr, r->new_saddr);
 		l4 += be16_to_cpu(r->sport) + (be16_to_cpu(r->new_sport) ^ 0xffff);
 		nat = true;
@@ -90,19 +107,19 @@ static int spe_ft_encode(const struct spe_ft_rule *r, __be32 *out)
 	if (r->daddr != r->new_daddr || r->dport != r->new_dport) {
 		u32 a = be32_to_cpu(r->new_daddr);
 
-		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 16, a >> 16);
-		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 18, a & 0xffff);
-		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 22, be16_to_cpu(r->new_dport));
+		w[n++] = SPE_W_REPLACE(ip_off + 16, a >> 16);
+		w[n++] = SPE_W_REPLACE(ip_off + 18, a & 0xffff);
+		w[n++] = SPE_W_REPLACE(ip_off + 22, be16_to_cpu(r->new_dport));
 		ip += spe_ft_csum32(r->daddr, r->new_daddr);
 		l4 += be16_to_cpu(r->dport) + (be16_to_cpu(r->new_dport) ^ 0xffff);
 		nat = true;
 	}
 	ip = spe_ft_fold(ip);
 	/* TTL is the high byte of word 4 of the IPv4 header */
-	w[n++] = 0x4a8080ff | ((SPE_FT_IP_OFF + 8) / 2) << 16 | ((SPE_FT_IP_OFF + 8) / 2) << 8;
-	w[n++] = 0x50800000 | ((SPE_FT_IP_OFF + 10) / 2) << 16 | spe_ft_fold(ip + 0x100);
+	w[n++] = 0x4a8080ff | ((ip_off + 8) / 2) << 16 | ((ip_off + 8) / 2) << 8;
+	w[n++] = 0x50800000 | ((ip_off + 10) / 2) << 16 | spe_ft_fold(ip + 0x100);
 	if (nat) {
-		l4csum = SPE_FT_IP_OFF + (r->proto == IPPROTO_UDP ? 26 : 36);
+		l4csum = ip_off + (r->proto == IPPROTO_UDP ? 26 : 36);
 		w[n++] = (r->proto == IPPROTO_UDP ? 0x51800000 : 0x50800000) |
 			 (l4csum / 2) << 16 | spe_ft_fold(ip + l4);
 	}

@@ -493,6 +493,7 @@ static int spe_ft_replace(struct spe_ft *ft, struct flow_cls_offload *cls)
 	struct bcmbca_sysport *priv = ft->priv;
 	__be32 words[SPE_FT_MAX_WORDS];
 	struct spe_ft_rule r = {};
+	u8 l2[SPE_FT_L2_MAX];
 	struct spe_ft_flow *f;
 	u32 mask[4];
 	int n, slot, ret;
@@ -514,7 +515,7 @@ static int spe_ft_replace(struct spe_ft *ft, struct flow_cls_offload *cls)
 		kfree(f);
 		return slot;
 	}
-	n = spe_ft_encode(&r, words);
+	n = spe_ft_encode(&r, l2, spe_ft_l2(&r, true, l2), 0, words);
 	memset(ft->lists + slot * SPE_LIST_SIZE, 0xff, SPE_LIST_SIZE);
 	memcpy(ft->lists + slot * SPE_LIST_SIZE, words, n * sizeof(words[0]));
 	wmb();		/* list in memory before the cache can refetch it */
