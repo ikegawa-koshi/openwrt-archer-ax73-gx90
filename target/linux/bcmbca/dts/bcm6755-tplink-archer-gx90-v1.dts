@@ -12,6 +12,7 @@
 #include <dt-bindings/leds/common.h>
 
 #include "broadcom/bcm47622.dtsi"
+#include "bcm47622-pcie-usb.dtsi"
 
 / {
 	model = "TP-Link Archer GX90 v1";
@@ -221,6 +222,55 @@
 		function = "i2c_sda";
 		groups = "i2c_sda_grp";
 	};
+
+	/* Power switch and overcurrent input of each USB socket */
+	pins_usb0_pwr: usb0-pwr-pins {
+		function = "usb0_pwr";
+		groups = "usb0_pwr_grp";
+	};
+
+	pins_usb1_pwr: usb1-pwr-pins {
+		function = "usb1_pwr";
+		groups = "usb1_pwr_grp";
+	};
+};
+
+/* The second 5 GHz radio, a BCM43684 with two lanes */
+&pcie0 {
+	dma-ranges = <0x02000000 0x0 0x00000000 0x00000000 0x0 0x20000000>;
+	brcm,clkreq-mode = "safe";
+	aspm-no-l0s;
+	status = "okay";
+};
+
+/* A USB 3.0 and a USB 2.0 socket */
+&usb_phy {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pins_usb0_pwr>, <&pins_usb1_pwr>;
+	/* The power switches are on with a high level, overcurrent is active low */
+	brcm,ipp = <0>;
+	brcm,ioc = <1>;
+	status = "okay";
+};
+
+&ehci {
+	status = "okay";
+};
+
+&ohci {
+	status = "okay";
+};
+
+&ehci1 {
+	status = "okay";
+};
+
+&ohci1 {
+	status = "okay";
+};
+
+&xhci {
+	status = "okay";
 };
 
 &pins_rgmii {

@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * PCIe and USB host of the BCM47622 family (BCM47622, BCM6755). Both blocks are
+ * the ones of the BCM63178; only their places in the power controller differ.
+ */
+
+#include <dt-bindings/phy/phy.h>
+#include <dt-bindings/power/brcm,bcm6755-pmb.h>
+
+/ {
+	bus@80000000 {
+		usb_phy: usb-phy@c200 {
+			compatible = "brcm,bcm63178-usb-phy";
+			reg = <0xc200 0x100>, <0xd940 0x6c0>;
+			reg-names = "ctrl", "xhci_ec";
+			power-domains = <&pmb_power BCM6755_PD_USB>;
+			dr_mode = "host";
+			brcm,has-xhci;
+			brcm,has-eohci;
+			#phy-cells = <1>;
+			status = "disabled";
+		};
+
+		ehci: usb@c300 {
+			compatible = "generic-ehci";
+			reg = <0xc300 0x100>;
+			interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&usb_phy PHY_TYPE_USB2>;
+			status = "disabled";
+		};
+
+		ohci: usb@c400 {
+			compatible = "generic-ohci";
+			reg = <0xc400 0x100>;
+			interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&usb_phy PHY_TYPE_USB2>;
+			status = "disabled";
+		};
+
+		ehci1: usb@c500 {
+			compatible = "generic-ehci";
+			reg = <0xc500 0x100>;
+			interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&usb_phy PHY_TYPE_USB2>;
+			status = "disabled";
+		};
+
+		ohci1: usb@c600 {
+			compatible = "generic-ohci";
+			reg = <0xc600 0x100>;
+			interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&usb_phy PHY_TYPE_USB2>;
+			status = "disabled";
+		};
+
+		xhci: usb@d000 {
+			compatible = "generic-xhci";
+			reg = <0xd000 0x8c8>;
+			interrupts = <GIC_SPI 74 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&usb_phy PHY_TYPE_USB3>;
+			status = "disabled";
+		};
+	};
+
+	pcie0: pcie@80040000 {
+		compatible = "brcm,bcm63178-pcie";
+		device_type = "pci";
+		reg = <0x80040000 0xa000>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		bus-range = <0x00 0x01>;
+		ranges = <0x02000000 0x0 0xc0000000 0xc0000000 0x0 0x10000000>;
+		/* One line for link events, errors, INTx and MSI */
+		interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "pcie", "msi";
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0x0 0x0 0x0 0x7>;
+		interrupt-map = <0x0 0x0 0x0 0x1 &gic GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>,
+				<0x0 0x0 0x0 0x2 &gic GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>,
+				<0x0 0x0 0x0 0x3 &gic GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>,
+				<0x0 0x0 0x0 0x4 &gic GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
+		msi-controller;
+		msi-parent = <&pcie0>;
+		power-domains = <&pmb_power BCM6755_PD_PCIE0>;
+		status = "disabled";
+	};
+};
