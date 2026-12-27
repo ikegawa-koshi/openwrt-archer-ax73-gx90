@@ -14,6 +14,7 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/dsa/brcm.h>
 #include <linux/etherdevice.h>
 #include <linux/if_vlan.h>
 #include <linux/interrupt.h>
@@ -26,6 +27,7 @@
 #include <linux/phylink.h>
 #include <linux/platform_device.h>
 #include <linux/u64_stats_sync.h>
+#include <net/dsa.h>
 #include <net/netdev_queues.h>
 
 #include "unimac.h"
@@ -102,6 +104,7 @@
 #define  RING_INTR_TIMEOUT		GENMASK(31, 16)
 #define TDMA_DESC_RING_PROD_CONS(r)	(0x4480 + (r) * 4)
 #define TDMA_DESC_RING_MAPPING(r)	(0x4500 + (r) * 4)
+#define  TDMA_MAPPING_PORT		GENMASK(5, 3)
 #define  TDMA_MAPPING_IGNORE_STATUS	BIT(6)
 #define TDMA_DDR_DESC_RING_START_LO(r)	(0x4600 + (r) * 8)
 #define TDMA_DDR_DESC_RING_START_HI(r)	(0x4604 + (r) * 8)
@@ -115,11 +118,14 @@
 #define  TDMA_EN			BIT(0)
 #define  TDMA_SW_BRCM_TAG		BIT(16)
 #define  TDMA_RING_CFG			BIT(19)
+#define  TDMA_ACB_EN			BIT(27)
 #define  TDMA_CSB_WR_EN			BIT(28)
 #define  TDMA_TPD_16B_EN		BIT(29)
 #define TDMA_STATUS			0x4888
 #define  TDMA_DISABLED			BIT(0)
 #define TDMA_TIER1_ARB_CTRL(n)		(0x4890 + (n) * 4)
+#define  TIER1_ARB_CREDIT		GENMASK(19, 4)
+#define  TIER1_ARB_MODE_RR		1
 #define TDMA_TIER1_ARB_QUEUE_EN(n)	(0x48b0 + (n) * 4)
 #define TDMA_CSB_INTR_CFG		0x48e8
 #define TDMA_CSB_ADDR_LO		0x48ec
@@ -138,6 +144,8 @@
 #define SPE_LIST_SIZE			128
 #define SPE_LIST_BYPASS			0xffff	/* descriptor uses no SPE list */
 #define SPE_TIMEOUT_US			3000
+/* a full ring goes out at the speed of its switch port */
+#define SPE_DRAIN_TIMEOUT_US		20000
 
 /* GIB, link to the switch IMP port (BCM63178) */
 #define GIB_CONTROL			0x8000
@@ -183,6 +191,7 @@
 #define RX_RING_SIZE			BIT(RX_RING_ORDER)
 #define TX_RING_ORDER			9
 #define TX_RING_SIZE			BIT(TX_RING_ORDER)
+#define TX_RINGS_MAX			5
 #define RX_BUF_SIZE			2048	/* RDMA_PKTBUF_SIZE reset value */
 #define RX_BUF_ALLOC			(NET_SKB_PAD + RX_BUF_SIZE + \
 					 SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
@@ -212,6 +221,10 @@
  * @rx_fcs_len: bytes of FCS included in the RSB frame length. The 63178's
  *	GIB forwards the FCS (measured: a 1500-byte tagged IP packet reached
  *	the VLAN device as 1504 bytes); the 47622's UniMAC strips it.
+ * @tx_rings: number of TX rings. With an integrated switch there is one for
+ *	each of its user ports, and a ring waits while the switch reports the
+ *	port congested (ACB): the switch has 128 KiB of buffers in all, and
+ *	drops what the CPU sends faster than the port does.
  * @rx_cindex_credit: RDMA_CINDEX counts posted buffers (consumer index
  *	plus ring size), not the consumer index. With CINDEX == PINDEX the
  *	63178 has no buffer and writes the frame to the ring base.
@@ -224,6 +237,7 @@ struct bcmbca_sysport_soc {
 	u32 rdma_ddr_mask;
 	u32 rdma_ddr_val;
 	u32 rx_fcs_len;
+	unsigned int tx_rings;
 	bool rx_cindex_credit;
 };
 
@@ -250,6 +264,20 @@ struct sysport_tx_slot {
 	unsigned int len;
 };
 
+struct sysport_tx_ring {
+	/* xmit */
+	u16 prod ____cacheline_aligned_in_smp;
+	unsigned int index;
+	struct sysport_tx_desc *desc;
+	dma_addr_t desc_dma;
+	struct u64_stats_sync drop_stats_sync;
+	u64 dropped;
+
+	/* TX NAPI */
+	u16 cons ____cacheline_aligned_in_smp;
+	struct sysport_tx_slot slots[TX_RING_SIZE];
+};
+
 struct bcmbca_sysport {
 	struct net_device *ndev;
 	struct device *dev;
@@ -261,10 +289,8 @@ struct bcmbca_sysport {
 	char irq_tx_name[IFNAMSIZ + 3];
 
 	struct sysport_rx_desc *rx_ring;
-	struct sysport_tx_desc *tx_ring;
 	__le16 *csb;
 	dma_addr_t rx_ring_dma;
-	dma_addr_t tx_ring_dma;
 	dma_addr_t csb_dma;
 
 	/* protects UMAC_CMD read-modify-write */
@@ -272,6 +298,7 @@ struct bcmbca_sysport {
 
 	struct phylink *phylink;
 	struct phylink_config phylink_config;
+	struct notifier_block netdev_nb;
 
 	/* RX NAPI */
 	struct napi_struct rx_napi ____cacheline_aligned_in_smp;
@@ -286,21 +313,17 @@ struct bcmbca_sysport {
 	u64 rx_length_errors;
 	struct sysport_rx_slot rx_slots[RX_RING_SIZE];
 
-	/* xmit */
-	u16 tx_prod ____cacheline_aligned_in_smp;
-	struct u64_stats_sync tx_drop_stats_sync;
-	u64 tx_dropped;
 #if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
 	struct spe_ft __rcu *spe_ft;
 #endif
 
 	/* TX NAPI */
 	struct napi_struct tx_napi ____cacheline_aligned_in_smp;
-	u16 tx_cons;
 	struct u64_stats_sync tx_stats_sync;
 	u64 tx_packets;
 	u64 tx_bytes;
-	struct sysport_tx_slot tx_slots[TX_RING_SIZE];
+
+	struct sysport_tx_ring tx[TX_RINGS_MAX];
 };
 
 static u16 sysport_rx_cindex(const struct bcmbca_sysport *priv)
@@ -531,28 +554,30 @@ static irqreturn_t sysport_rx_isr(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static u16 sysport_tx_avail(struct bcmbca_sysport *priv)
+static u16 sysport_tx_avail(struct sysport_tx_ring *ring)
 {
-	/* pairs with smp_store_release() in sysport_tx_poll() */
-	u16 cons = smp_load_acquire(&priv->tx_cons);
+	/* pairs with smp_store_release() in sysport_tx_reclaim() */
+	u16 cons = smp_load_acquire(&ring->cons);
 
-	return TX_RING_SIZE - 1 - (u16)(READ_ONCE(priv->tx_prod) - cons);
+	return TX_RING_SIZE - 1 - (u16)(READ_ONCE(ring->prod) - cons);
 }
 
-static int sysport_tx_poll(struct napi_struct *napi, int budget)
+static void sysport_tx_reclaim(struct bcmbca_sysport *priv,
+			       struct sysport_tx_ring *ring, int budget,
+			       unsigned int *tx_pkts, unsigned int *tx_bytes)
 {
-	struct bcmbca_sysport *priv = container_of(napi, struct bcmbca_sysport, tx_napi);
-	struct net_device *ndev = priv->ndev;
 	unsigned int pkts = 0, bytes = 0;
-	u16 hw_cons, cons = priv->tx_cons;
+	u16 hw_cons, cons = ring->cons;
 
-	hw_cons = le16_to_cpu(READ_ONCE(priv->csb[0]));
+	hw_cons = le16_to_cpu(READ_ONCE(priv->csb[ring->index]));
+	if (cons == hw_cons)
+		return;
 	dma_rmb();
 
 	while (cons != hw_cons) {
 		struct sysport_tx_slot *slot;
 
-		slot = &priv->tx_slots[cons & (TX_RING_SIZE - 1)];
+		slot = &ring->slots[cons & (TX_RING_SIZE - 1)];
 		dma_unmap_single(priv->dev, slot->dma, slot->len, DMA_TO_DEVICE);
 		bytes += slot->len;
 		pkts++;
@@ -561,15 +586,27 @@ static int sysport_tx_poll(struct napi_struct *napi, int budget)
 		cons++;
 	}
 	/* slots are free only after this, pairs with sysport_tx_avail() */
-	smp_store_release(&priv->tx_cons, cons);
+	smp_store_release(&ring->cons, cons);
+
+	netif_txq_completed_wake(netdev_get_tx_queue(priv->ndev, ring->index),
+				 pkts, bytes, sysport_tx_avail(ring),
+				 TX_RING_SIZE / 2);
+	*tx_pkts += pkts;
+	*tx_bytes += bytes;
+}
+
+static int sysport_tx_poll(struct napi_struct *napi, int budget)
+{
+	struct bcmbca_sysport *priv = container_of(napi, struct bcmbca_sysport, tx_napi);
+	unsigned int r, pkts = 0, bytes = 0;
+
+	for (r = 0; r < priv->soc->tx_rings; r++)
+		sysport_tx_reclaim(priv, &priv->tx[r], budget, &pkts, &bytes);
 
 	u64_stats_update_begin(&priv->tx_stats_sync);
 	priv->tx_packets += pkts;
 	priv->tx_bytes += bytes;
 	u64_stats_update_end(&priv->tx_stats_sync);
-
-	netif_txq_completed_wake(netdev_get_tx_queue(ndev, 0), pkts, bytes,
-				 sysport_tx_avail(priv), TX_RING_SIZE / 2);
 
 	/* netpoll calls with budget 0 and must not complete NAPI */
 	if (!budget)
@@ -577,8 +614,9 @@ static int sysport_tx_poll(struct napi_struct *napi, int budget)
 
 	/* ack first, a completion after the check raises the IRQ again */
 	intrl2_ack_sync(priv, 1);
-	if (le16_to_cpu(READ_ONCE(priv->csb[0])) != cons)
-		return budget;
+	for (r = 0; r < priv->soc->tx_rings; r++)
+		if (le16_to_cpu(READ_ONCE(priv->csb[r])) != priv->tx[r].cons)
+			return budget;
 	if (napi_complete_done(napi, 0))
 		intrl2_unmask(priv, 1);
 
@@ -598,13 +636,14 @@ static irqreturn_t sysport_tx_isr(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static u16 sysport_tx_submit(struct bcmbca_sysport *priv, struct sk_buff *skb,
+static u16 sysport_tx_submit(struct bcmbca_sysport *priv,
+			     struct sysport_tx_ring *ring, struct sk_buff *skb,
 			     dma_addr_t dma, u16 spe_index)
 {
-	u16 prod = priv->tx_prod;
+	u16 prod = ring->prod;
 	unsigned int idx = prod & (TX_RING_SIZE - 1);
-	struct sysport_tx_slot *slot = &priv->tx_slots[idx];
-	struct sysport_tx_desc *desc = &priv->tx_ring[idx];
+	struct sysport_tx_slot *slot = &ring->slots[idx];
+	struct sysport_tx_desc *desc = &ring->desc[idx];
 
 	slot->skb = skb;
 	slot->dma = dma;
@@ -617,52 +656,68 @@ static u16 sysport_tx_submit(struct bcmbca_sysport *priv, struct sk_buff *skb,
 	desc->tag = 0;
 	desc->vid = cpu_to_le32((u32)spe_index << 16);
 
-	netdev_sent_queue(priv->ndev, skb->len);
-	WRITE_ONCE(priv->tx_prod, ++prod);
+	netdev_tx_sent_queue(netdev_get_tx_queue(priv->ndev, ring->index),
+			     skb->len);
+	WRITE_ONCE(ring->prod, ++prod);
 	dma_wmb();	/* descriptor before the doorbell */
-	sysport_writel(priv, prod, TDMA_DESC_RING_PROD_CONS(0));
+	sysport_writel(priv, prod, TDMA_DESC_RING_PROD_CONS(ring->index));
 	return prod;
+}
+
+static void sysport_tx_drop(struct sysport_tx_ring *ring)
+{
+	u64_stats_update_begin(&ring->drop_stats_sync);
+	ring->dropped++;
+	u64_stats_update_end(&ring->drop_stats_sync);
 }
 
 static netdev_tx_t sysport_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
 	struct bcmbca_sysport *priv = netdev_priv(ndev);
-	struct netdev_queue *txq = netdev_get_tx_queue(ndev, 0);
+	struct sysport_tx_ring *ring = &priv->tx[skb_get_queue_mapping(skb)];
+	struct netdev_queue *txq = netdev_get_tx_queue(ndev, ring->index);
 	dma_addr_t dma;
 
 	/* the queue can be woken while the ring is still full */
-	if (unlikely(!sysport_tx_avail(priv)) &&
-	    !netif_txq_try_stop(txq, sysport_tx_avail(priv), 1))
+	if (unlikely(!sysport_tx_avail(ring)) &&
+	    !netif_txq_try_stop(txq, sysport_tx_avail(ring), 1))
 		return NETDEV_TX_BUSY;
 
 	if (unlikely(skb->len > FIELD_MAX(TX_DESC_LEN))) {
-		u64_stats_update_begin(&priv->tx_drop_stats_sync);
-		priv->tx_dropped++;
-		u64_stats_update_end(&priv->tx_drop_stats_sync);
+		sysport_tx_drop(ring);
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
 
 	if (skb_put_padto(skb, ETH_ZLEN)) {
-		u64_stats_update_begin(&priv->tx_drop_stats_sync);
-		priv->tx_dropped++;
-		u64_stats_update_end(&priv->tx_drop_stats_sync);
+		sysport_tx_drop(ring);
 		return NETDEV_TX_OK;
 	}
 
 	dma = dma_map_single(priv->dev, skb->data, skb->len, DMA_TO_DEVICE);
 	if (dma_mapping_error(priv->dev, dma)) {
-		u64_stats_update_begin(&priv->tx_drop_stats_sync);
-		priv->tx_dropped++;
-		u64_stats_update_end(&priv->tx_drop_stats_sync);
+		sysport_tx_drop(ring);
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
 
-	sysport_tx_submit(priv, skb, dma, SPE_LIST_BYPASS);
-	netif_txq_maybe_stop(txq, sysport_tx_avail(priv), 1, TX_RING_SIZE / 2);
+	sysport_tx_submit(priv, ring, skb, dma, SPE_LIST_BYPASS);
+	netif_txq_maybe_stop(txq, sysport_tx_avail(ring), 1, TX_RING_SIZE / 2);
 
 	return NETDEV_TX_OK;
+}
+
+/* The DSA tagger has put the switch port into the queue mapping */
+static u16 sysport_select_queue(struct net_device *ndev, struct sk_buff *skb,
+				struct net_device *sb_dev)
+{
+	u16 port;
+
+	if (!netdev_uses_dsa(ndev))
+		return netdev_pick_tx(ndev, skb, sb_dev);
+
+	port = BRCM_TAG_GET_PORT(skb_get_queue_mapping(skb));
+	return port < ndev->real_num_tx_queues ? port : 0;
 }
 
 static int sysport_dma_stop(struct bcmbca_sysport *priv)
@@ -688,7 +743,7 @@ static int sysport_dma_stop(struct bcmbca_sysport *priv)
 
 static void sysport_free_rings(struct bcmbca_sysport *priv)
 {
-	unsigned int i;
+	unsigned int i, r;
 
 	for (i = 0; i < RX_RING_SIZE; i++) {
 		struct sysport_rx_slot *slot = &priv->rx_slots[i];
@@ -700,44 +755,56 @@ static void sysport_free_rings(struct bcmbca_sysport *priv)
 		slot->buf = NULL;
 	}
 
-	for (i = 0; i < TX_RING_SIZE; i++) {
-		struct sysport_tx_slot *slot = &priv->tx_slots[i];
+	for (r = 0; r < priv->soc->tx_rings; r++) {
+		struct sysport_tx_ring *ring = &priv->tx[r];
 
-		if (!slot->skb)
-			continue;
-		dma_unmap_single(priv->dev, slot->dma, slot->len, DMA_TO_DEVICE);
-		dev_kfree_skb_any(slot->skb);
-		slot->skb = NULL;
+		for (i = 0; i < TX_RING_SIZE; i++) {
+			struct sysport_tx_slot *slot = &ring->slots[i];
+
+			if (!slot->skb)
+				continue;
+			dma_unmap_single(priv->dev, slot->dma, slot->len,
+					 DMA_TO_DEVICE);
+			dev_kfree_skb_any(slot->skb);
+			slot->skb = NULL;
+		}
+		netdev_tx_reset_queue(netdev_get_tx_queue(priv->ndev, r));
+		if (ring->desc)
+			dma_free_coherent(priv->dev,
+					  TX_RING_SIZE * sizeof(*ring->desc),
+					  ring->desc, ring->desc_dma);
+		ring->desc = NULL;
 	}
-	netdev_reset_queue(priv->ndev);
 
 	if (priv->rx_ring)
 		dma_free_coherent(priv->dev, RX_RING_SIZE * sizeof(*priv->rx_ring),
 				  priv->rx_ring, priv->rx_ring_dma);
-	if (priv->tx_ring)
-		dma_free_coherent(priv->dev, TX_RING_SIZE * sizeof(*priv->tx_ring),
-				  priv->tx_ring, priv->tx_ring_dma);
 	if (priv->csb)
 		dma_free_coherent(priv->dev, CSB_SIZE, priv->csb, priv->csb_dma);
 	priv->rx_ring = NULL;
-	priv->tx_ring = NULL;
 	priv->csb = NULL;
 }
 
 static int sysport_alloc_rings(struct bcmbca_sysport *priv)
 {
-	unsigned int i;
+	unsigned int i, r;
 
 	priv->rx_ring = dma_alloc_coherent(priv->dev,
 					   RX_RING_SIZE * sizeof(*priv->rx_ring),
 					   &priv->rx_ring_dma, GFP_KERNEL);
-	priv->tx_ring = dma_alloc_coherent(priv->dev,
-					   TX_RING_SIZE * sizeof(*priv->tx_ring),
-					   &priv->tx_ring_dma, GFP_KERNEL);
 	priv->csb = dma_alloc_coherent(priv->dev, CSB_SIZE, &priv->csb_dma,
 				       GFP_KERNEL);
-	if (!priv->rx_ring || !priv->tx_ring || !priv->csb)
+	if (!priv->rx_ring || !priv->csb)
 		goto err;
+	for (r = 0; r < priv->soc->tx_rings; r++) {
+		struct sysport_tx_ring *ring = &priv->tx[r];
+
+		ring->desc = dma_alloc_coherent(priv->dev,
+						TX_RING_SIZE * sizeof(*ring->desc),
+						&ring->desc_dma, GFP_KERNEL);
+		if (!ring->desc)
+			goto err;
+	}
 
 	for (i = 0; i < RX_RING_SIZE; i++) {
 		dma_addr_t dma;
@@ -794,6 +861,7 @@ static void sysport_set_max_frame_len(struct bcmbca_sysport *priv,
 
 static int sysport_hw_init(struct bcmbca_sysport *priv)
 {
+	unsigned int r, n = priv->soc->tx_rings;
 	u32 val;
 	int ret;
 
@@ -801,8 +869,9 @@ static int sysport_hw_init(struct bcmbca_sysport *priv)
 	sysport_umac_reset(priv);
 	sysport_dma_stop(priv);
 	intrl2_disable_all(priv);
-	/* ring stays off until doorbell is reset, see below */
-	sysport_writel(priv, 0, TDMA_DESC_RING_CONTROL(0));
+	/* rings stay off until doorbell is reset, see below */
+	for (r = 0; r < n; r++)
+		sysport_writel(priv, 0, TDMA_DESC_RING_CONTROL(r));
 
 	/* ring indexes survive a soft reset, only the flush clears them */
 	sysport_writel(priv, TOPCTRL_FLUSH, TOPCTRL_RX_FLUSH_CNTL);
@@ -838,9 +907,11 @@ static int sysport_hw_init(struct bcmbca_sysport *priv)
 		    RBUF_BAD_PKT_DISCARD);
 
 	priv->rx_cons = 0;
-	priv->tx_prod = 0;
-	priv->tx_cons = 0;
-	priv->csb[0] = 0;
+	for (r = 0; r < n; r++) {
+		priv->tx[r].prod = 0;
+		priv->tx[r].cons = 0;
+		priv->csb[r] = 0;
+	}
 
 	sysport_rmw(priv, RDMA_CONTROL, RDMA_EN | priv->soc->rdma_ddr_mask,
 		    priv->soc->rdma_ddr_val);
@@ -862,22 +933,32 @@ static int sysport_hw_init(struct bcmbca_sysport *priv)
 	sysport_writel(priv, upper_32_bits(priv->csb_dma), TDMA_CSB_ADDR_HI);
 	sysport_rmw(priv, TDMA_CONTROL, 0, TDMA_CSB_WR_EN);
 
-	sysport_writel(priv, TX_RING_MAX_THRESHOLD,
-		       TDMA_DESC_RING_MAX_THRESHOLD(0));
-	sysport_writel(priv, lower_32_bits(priv->tx_ring_dma),
-		       TDMA_DDR_DESC_RING_START_LO(0));
-	sysport_writel(priv, upper_32_bits(priv->tx_ring_dma),
-		       TDMA_DDR_DESC_RING_START_HI(0));
-	sysport_writel(priv, TX_RING_ORDER, TDMA_DDR_DESC_RING_SIZE(0));
-	sysport_writel(priv, DDR_DESC_RING_CTRL_VENDOR, TDMA_DDR_DESC_RING_CTRL(0));
-	sysport_writel(priv, DDR_DESC_RING_PUSH_TIMER_VENDOR,
-		       TDMA_DDR_DESC_RING_PUSH_TIMER(0));
-	sysport_writel(priv, FIELD_PREP(RING_INTR_TIMEOUT, TX_COAL_TIMEOUT) |
-		       FIELD_PREP(RING_INTR_THRESH, TX_COAL_FRAMES),
-		       TDMA_DESC_RING_INTR_CONTROL(0));
-	sysport_writel(priv, TDMA_MAPPING_IGNORE_STATUS, TDMA_DESC_RING_MAPPING(0));
-	sysport_writel(priv, 0, TDMA_TIER1_ARB_CTRL(0));
-	sysport_writel(priv, BIT(0), TDMA_TIER1_ARB_QUEUE_EN(0));
+	for (r = 0; r < n; r++) {
+		struct sysport_tx_ring *ring = &priv->tx[r];
+
+		sysport_writel(priv, TX_RING_MAX_THRESHOLD,
+			       TDMA_DESC_RING_MAX_THRESHOLD(r));
+		sysport_writel(priv, lower_32_bits(ring->desc_dma),
+			       TDMA_DDR_DESC_RING_START_LO(r));
+		sysport_writel(priv, upper_32_bits(ring->desc_dma),
+			       TDMA_DDR_DESC_RING_START_HI(r));
+		sysport_writel(priv, TX_RING_ORDER, TDMA_DDR_DESC_RING_SIZE(r));
+		sysport_writel(priv, DDR_DESC_RING_CTRL_VENDOR,
+			       TDMA_DDR_DESC_RING_CTRL(r));
+		sysport_writel(priv, DDR_DESC_RING_PUSH_TIMER_VENDOR,
+			       TDMA_DDR_DESC_RING_PUSH_TIMER(r));
+		sysport_writel(priv, FIELD_PREP(RING_INTR_TIMEOUT, TX_COAL_TIMEOUT) |
+			       FIELD_PREP(RING_INTR_THRESH, TX_COAL_FRAMES),
+			       TDMA_DESC_RING_INTR_CONTROL(r));
+		/* queue 0 of switch port r */
+		sysport_writel(priv, n > 1 ? FIELD_PREP(TDMA_MAPPING_PORT, r) :
+					     TDMA_MAPPING_IGNORE_STATUS,
+			       TDMA_DESC_RING_MAPPING(r));
+	}
+	sysport_writel(priv, n > 1 ? FIELD_PREP(TIER1_ARB_CREDIT, 0x20) |
+				     TIER1_ARB_MODE_RR : 0,
+		       TDMA_TIER1_ARB_CTRL(0));
+	sysport_writel(priv, GENMASK(n - 1, 0), TDMA_TIER1_ARB_QUEUE_EN(0));
 
 	sysport_writel(priv, INTC_SEL_RDMA_BUF_DONE, INTC(0) + INTC_MAPPING_0);
 	sysport_writel(priv, 0, INTC(1) + INTC_MAPPING_1);
@@ -885,7 +966,8 @@ static int sysport_hw_init(struct bcmbca_sysport *priv)
 	sysport_writel(priv, INTC_CSB_EN_ALL, INTC(1) + INTC_CSB_EN);
 
 	sysport_rmw(priv, TDMA_CONTROL, TDMA_SW_BRCM_TAG,
-		    TDMA_TPD_16B_EN | TDMA_RING_CFG);
+		    TDMA_TPD_16B_EN | TDMA_RING_CFG |
+		    (n > 1 ? TDMA_ACB_EN : 0));
 	sysport_rmw(priv, RXCHK_CONTROL, 0, RXCHK_MLT_EN);
 
 	wmb();	/* rings before DMA enable */
@@ -912,8 +994,10 @@ static int sysport_hw_init(struct bcmbca_sysport *priv)
 	 * The doorbell is not cleared by the flush. If the ring is enabled
 	 * before, HW fetches old descriptors and TX hangs.
 	 */
-	sysport_writel(priv, 0, TDMA_DESC_RING_PROD_CONS(0));
-	sysport_writel(priv, TDMA_RING_EN, TDMA_DESC_RING_CONTROL(0));
+	for (r = 0; r < n; r++) {
+		sysport_writel(priv, 0, TDMA_DESC_RING_PROD_CONS(r));
+		sysport_writel(priv, TDMA_RING_EN, TDMA_DESC_RING_CONTROL(r));
+	}
 
 	/* vendor clock divider setting */
 	sysport_rmw(priv, TOPCTRL_MISC_CNTL, MISC_CNTL_CLK_DIV,
@@ -1045,7 +1129,7 @@ static int sysport_open(struct net_device *ndev)
 #if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
 	spe_ft_open(priv);
 #endif
-	netif_start_queue(ndev);
+	netif_tx_start_all_queues(ndev);
 	return 0;
 
 err_irq_rx:
@@ -1063,7 +1147,7 @@ static int sysport_stop(struct net_device *ndev)
 {
 	struct bcmbca_sysport *priv = netdev_priv(ndev);
 
-	netif_stop_queue(ndev);
+	netif_tx_stop_all_queues(ndev);
 #if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
 	spe_ft_stop(priv);
 #endif
@@ -1137,7 +1221,7 @@ static void sysport_get_stats64(struct net_device *ndev,
 				struct rtnl_link_stats64 *stats)
 {
 	struct bcmbca_sysport *priv = netdev_priv(ndev);
-	unsigned int start;
+	unsigned int r, start;
 
 	do {
 		start = u64_stats_fetch_begin(&priv->rx_stats_sync);
@@ -1155,16 +1239,23 @@ static void sysport_get_stats64(struct net_device *ndev,
 		stats->tx_bytes = priv->tx_bytes;
 	} while (u64_stats_fetch_retry(&priv->tx_stats_sync, start));
 
-	do {
-		start = u64_stats_fetch_begin(&priv->tx_drop_stats_sync);
-		stats->tx_dropped = priv->tx_dropped;
-	} while (u64_stats_fetch_retry(&priv->tx_drop_stats_sync, start));
+	for (r = 0; r < priv->soc->tx_rings; r++) {
+		struct sysport_tx_ring *ring = &priv->tx[r];
+		u64 dropped;
+
+		do {
+			start = u64_stats_fetch_begin(&ring->drop_stats_sync);
+			dropped = ring->dropped;
+		} while (u64_stats_fetch_retry(&ring->drop_stats_sync, start));
+		stats->tx_dropped += dropped;
+	}
 }
 
 static const struct net_device_ops sysport_netdev_ops = {
 	.ndo_open		= sysport_open,
 	.ndo_stop		= sysport_stop,
 	.ndo_start_xmit		= sysport_xmit,
+	.ndo_select_queue	= sysport_select_queue,
 	.ndo_set_mac_address	= sysport_set_mac_address,
 	.ndo_change_mtu		= sysport_change_mtu,
 	.ndo_set_rx_mode	= sysport_set_rx_mode,
@@ -1198,15 +1289,36 @@ static const struct ethtool_ops sysport_ethtool_ops = {
 	.set_link_ksettings	= sysport_set_link_ksettings,
 };
 
+/* A ring watches queue 0 of its switch port. DSA gives the netdev of a port one
+ * TX queue for each egress queue of the switch, and the stack spreads the flows
+ * over them: leave it queue 0 only.
+ */
+static int sysport_netdevice_event(struct notifier_block *nb,
+				   unsigned long event, void *ptr)
+{
+	struct bcmbca_sysport *priv = container_of(nb, struct bcmbca_sysport,
+						   netdev_nb);
+	struct netdev_notifier_changeupper_info *info = ptr;
+
+	if (event != NETDEV_CHANGEUPPER ||
+	    netdev_notifier_info_to_dev(ptr) != priv->ndev ||
+	    !info->linking || !dsa_user_dev_check(info->upper_dev))
+		return NOTIFY_DONE;
+
+	return notifier_from_errno(netif_set_real_num_tx_queues(info->upper_dev, 1));
+}
+
 static int bcmbca_sysport_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct bcmbca_sysport_soc *soc = of_device_get_match_data(dev);
 	struct bcmbca_sysport *priv;
 	struct net_device *ndev;
 	phy_interface_t mode;
+	unsigned int r;
 	int ret;
 
-	ndev = devm_alloc_etherdev(dev, sizeof(*priv));
+	ndev = devm_alloc_etherdev_mqs(dev, sizeof(*priv), soc->tx_rings, 1);
 	if (!ndev)
 		return -ENOMEM;
 	SET_NETDEV_DEV(ndev, dev);
@@ -1215,11 +1327,14 @@ static int bcmbca_sysport_probe(struct platform_device *pdev)
 	priv = netdev_priv(ndev);
 	priv->ndev = ndev;
 	priv->dev = dev;
-	priv->soc = of_device_get_match_data(dev);
+	priv->soc = soc;
 	spin_lock_init(&priv->cmd_lock);
 	u64_stats_init(&priv->rx_stats_sync);
 	u64_stats_init(&priv->tx_stats_sync);
-	u64_stats_init(&priv->tx_drop_stats_sync);
+	for (r = 0; r < soc->tx_rings; r++) {
+		priv->tx[r].index = r;
+		u64_stats_init(&priv->tx[r].drop_stats_sync);
+	}
 
 	priv->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(priv->base))
@@ -1276,11 +1391,17 @@ static int bcmbca_sysport_probe(struct platform_device *pdev)
 	netif_napi_add_weight(ndev, &priv->rx_napi, sysport_rx_poll, NAPI_WEIGHT);
 	netif_napi_add_tx(ndev, &priv->tx_napi, sysport_tx_poll);
 
-	ret = register_netdev(ndev);
-	if (ret) {
-		phylink_destroy(priv->phylink);
-		return ret;
+	/* before the switch finds its conduit */
+	if (soc->tx_rings > 1) {
+		priv->netdev_nb.notifier_call = sysport_netdevice_event;
+		ret = register_netdevice_notifier(&priv->netdev_nb);
+		if (ret)
+			goto err_phylink;
 	}
+
+	ret = register_netdev(ndev);
+	if (ret)
+		goto err_notifier;
 #if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
 	spe_ft_probe(priv);
 #endif
@@ -1289,6 +1410,13 @@ static int bcmbca_sysport_probe(struct platform_device *pdev)
 		    sysport_readl(priv, TOPCTRL_REV_CNTL) & REV_MASK,
 		    &pdev->resource[0].start, priv->irq_rx, priv->irq_tx);
 	return 0;
+
+err_notifier:
+	if (soc->tx_rings > 1)
+		unregister_netdevice_notifier(&priv->netdev_nb);
+err_phylink:
+	phylink_destroy(priv->phylink);
+	return ret;
 }
 
 static void bcmbca_sysport_remove(struct platform_device *pdev)
@@ -1300,6 +1428,8 @@ static void bcmbca_sysport_remove(struct platform_device *pdev)
 	spe_ft_remove(priv);
 #endif
 	unregister_netdev(ndev);
+	if (priv->soc->tx_rings > 1)
+		unregister_netdevice_notifier(&priv->netdev_nb);
 	phylink_destroy(priv->phylink);
 }
 
@@ -1326,6 +1456,7 @@ static const struct bcmbca_sysport_soc bcm47622_soc = {
 	.timer_tick = TIMER_TICK_VENDOR,
 	.rdma_ddr_mask = RDMA_RING_CFG,
 	.rdma_ddr_val = BIT(1),	/* RDMA_RING_CFG = 1 */
+	.tx_rings = 1,
 };
 
 static const struct bcmbca_sysport_soc bcm63178_soc = {
@@ -1333,6 +1464,7 @@ static const struct bcmbca_sysport_soc bcm63178_soc = {
 	.rdma_ddr_mask = RDMA_RING_CFG | RDMA_63178_RING_CFG_DDR,
 	.rdma_ddr_val = RDMA_63178_RING_CFG_DDR | RDMA_63178_DISCARD_EN,
 	.rx_fcs_len = ETH_FCS_LEN,
+	.tx_rings = 5,		/* switch ports 0-4 */
 	.rx_cindex_credit = true,
 };
 

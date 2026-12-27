@@ -6,7 +6,7 @@
  * The BCM63178 has no hardware RX flow classifier. Offloaded flows are
  * matched in the RX NAPI poll on the 5-tuple key that RXCHK writes into the
  * receive status block (RSB), and the RX buffer is sent back zero-copy on
- * TDMA ring 0 with an SPE command list. The SPE rewrites the MAC addresses,
+ * the TDMA ring of its egress port with an SPE command list. The SPE rewrites the MAC addresses,
  * the Broadcom tag, TTL, the NAT fields and the checksums. Such packets
  * bypass GRO, DSA, netfilter and qdiscs, as any offloaded flow does.
  *
@@ -49,6 +49,7 @@ struct spe_ft_flow {
 	struct spe_ft *ft;
 	unsigned long cookie;
 	u32 key[4], mask0;
+	struct sysport_tx_ring *ring;	/* of the egress port */
 	u16 slot, mtu, retire_prod;
 	u8 mac_idx;			/* ft->macs[] entry for this flow's egress SA */
 	struct u64_stats_sync syncp;
@@ -80,18 +81,27 @@ struct spe_ft {
 static DEFINE_MUTEX(spe_ft_mutex);	/* control path; one SYSPORT instance */
 static LIST_HEAD(spe_ft_block_list);
 
-static u16 sysport_tx_avail(struct bcmbca_sysport *priv);
-static u16 sysport_tx_submit(struct bcmbca_sysport *priv, struct sk_buff *skb,
+static u16 sysport_tx_avail(struct sysport_tx_ring *ring);
+static u16 sysport_tx_submit(struct bcmbca_sysport *priv,
+			     struct sysport_tx_ring *ring, struct sk_buff *skb,
 			     dma_addr_t dma, u16 spe_index);
 
-static int sysport_spe_wait_tx(struct bcmbca_sysport *priv, u16 prod)
+static int sysport_spe_wait_tx(struct bcmbca_sysport *priv)
 {
+	unsigned int r;
 	u16 cons;
+	int ret;
 
 	/* Same completion boundary used by TX NAPI to release packet DMA. */
-	return read_poll_timeout_atomic(le16_to_cpu, cons, cons == prod,
-					2, SPE_TIMEOUT_US, false,
-					READ_ONCE(priv->csb[0]));
+	for (r = 0; r < priv->soc->tx_rings; r++) {
+		ret = read_poll_timeout_atomic(le16_to_cpu, cons,
+					       cons == priv->tx[r].prod,
+					       2, SPE_DRAIN_TIMEOUT_US, false,
+					       READ_ONCE(priv->csb[r]));
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 static int sysport_spe_invalidate(struct bcmbca_sysport *priv, u16 slot)
@@ -108,7 +118,7 @@ static bool spe_ft_xmit(struct bcmbca_sysport *priv, struct spe_ft *ft,
 			struct spe_ft_flow *f, void *buf, unsigned int len,
 			unsigned int l3len)
 {
-	struct netdev_queue *txq = netdev_get_tx_queue(priv->ndev, 0);
+	struct netdev_queue *txq = netdev_get_tx_queue(priv->ndev, f->ring->index);
 	struct sk_buff *skb;
 	dma_addr_t dma;
 
@@ -116,7 +126,7 @@ static bool spe_ft_xmit(struct bcmbca_sysport *priv, struct spe_ft *ft,
 		ft->busy++;
 		return false;
 	}
-	if (netif_xmit_frozen_or_stopped(txq) || !sysport_tx_avail(priv)) {
+	if (netif_xmit_frozen_or_stopped(txq) || !sysport_tx_avail(f->ring)) {
 		__netif_tx_unlock(txq);
 		ft->busy++;
 		return false;
@@ -136,8 +146,8 @@ static bool spe_ft_xmit(struct bcmbca_sysport *priv, struct spe_ft *ft,
 		ft->drops++;
 		return true;
 	}
-	sysport_tx_submit(priv, skb, dma, f->slot);
-	netif_txq_maybe_stop(txq, sysport_tx_avail(priv), 1, TX_RING_SIZE / 2);
+	sysport_tx_submit(priv, f->ring, skb, dma, f->slot);
+	netif_txq_maybe_stop(txq, sysport_tx_avail(f->ring), 1, TX_RING_SIZE / 2);
 	__netif_tx_unlock(txq);
 
 	u64_stats_update_begin(&f->syncp);
@@ -195,12 +205,13 @@ out:
 
 static void spe_ft_reap(struct spe_ft *ft, bool all)
 {
-	/* pairs with the TX NAPI store of tx_cons */
-	u16 cons = smp_load_acquire(&ft->priv->tx_cons);
 	struct spe_ft_flow *f, *tmp;
+	u16 cons;
 
 	spin_lock_bh(&ft->retire_lock);
 	list_for_each_entry_safe(f, tmp, &ft->retired, retire) {
+		/* pairs with the TX NAPI store of cons */
+		cons = smp_load_acquire(&f->ring->cons);
 		if (!all && (s16)(cons - f->retire_prod) < 0)
 			continue;
 		clear_bit(f->slot, ft->used);
@@ -217,7 +228,7 @@ static void spe_ft_rcu_retire(struct rcu_head *head)
 	struct spe_ft *ft = f->ft;
 
 	/* every descriptor naming the slot is at or below this producer index */
-	f->retire_prod = READ_ONCE(ft->priv->tx_prod);
+	f->retire_prod = READ_ONCE(f->ring->prod);
 	spin_lock(&ft->retire_lock);
 	list_add_tail(&f->retire, &ft->retired);
 	spin_unlock(&ft->retire_lock);
@@ -293,7 +304,7 @@ static int spe_ft_hw_stop(struct spe_ft *ft)
 	WRITE_ONCE(ft->hw_on, false);
 	synchronize_net();
 	netif_tx_lock_bh(priv->ndev);
-	ret = sysport_spe_wait_tx(priv, priv->tx_prod);
+	ret = sysport_spe_wait_tx(priv);
 	sysport_rmw(priv, SPE_CONTROL, SPE_EN, 0);
 	sysport_readl(priv, SPE_CONTROL);
 	sysport_writel(priv, ft->rxchk_saved, RXCHK_CONTROL);
@@ -523,6 +534,7 @@ static int spe_ft_replace(struct spe_ft *ft, struct flow_cls_offload *cls)
 	}
 
 	f->ft = ft;
+	f->ring = &priv->tx[r.out_port < priv->soc->tx_rings ? r.out_port : 0];
 	f->cookie = cls->cookie;
 	f->slot = slot;
 	f->mtu = r.mtu;
