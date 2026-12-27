@@ -1581,6 +1581,8 @@ static void bcmbca_sp_mac_link_up(struct phylink_config *config,
 	u32 cmd, ipg;
 
 	switch (speed) {
+	case SPEED_2500:
+		/* The SerDes runs 2.5 times as fast, the MAC stays at 1000 */
 	case SPEED_1000:
 		cmd = CMD_SPEED_1000 << CMD_SPEED_SHIFT;
 		ib_status |= IB_STATUS_SPEED_1000;
@@ -1852,6 +1854,17 @@ static int bcmbca_sp_probe(struct platform_device *pdev)
 	__set_bit(PHY_INTERFACE_MODE_INTERNAL,
 		  priv->phylink_config.supported_interfaces);
 	phy_interface_set_rgmii(priv->phylink_config.supported_interfaces);
+	/*
+	 * The second SYSTEMPORT has the SerDes when it is not on RGMII. The
+	 * driver of the PHY behind it sets the SerDes up.
+	 */
+	if (id == 1) {
+		__set_bit(PHY_INTERFACE_MODE_SGMII,
+			  priv->phylink_config.supported_interfaces);
+		__set_bit(PHY_INTERFACE_MODE_2500BASEX,
+			  priv->phylink_config.supported_interfaces);
+		priv->phylink_config.mac_capabilities |= MAC_2500FD;
+	}
 
 	priv->phylink = phylink_create(&priv->phylink_config,
 				       of_fwnode_handle(np), phy_mode,

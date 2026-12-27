@@ -21,6 +21,7 @@
 	aliases {
 		serial0 = &uart0;
 		ethernet0 = &sysport0;
+		ethernet1 = &sysport1;
 	};
 
 	chosen {
@@ -283,6 +284,16 @@
 
 /* The four gigabit ports are on a BCM53134, sockets LAN1 to LAN4 = ports 3 to 0 */
 &mdio {
+	/*
+	 * BCM54991EL, the PHY of the 2.5G socket. It does not answer before the
+	 * SerDes of the chip gives it a clock, so it needs its ID here.
+	 */
+	wan_phy: ethernet-phy@1f {
+		compatible = "ethernet-phy-id3590.5089";
+		reg = <0x1f>;
+		brcm,serdes-ctrl = <0x804110a8>;
+	};
+
 	switch@1e {
 		compatible = "brcm,bcm53134";
 		reg = <0x1e>;
@@ -343,6 +354,14 @@
  * sysport1 goes to the 2.5G port: a SerDes and a BCM54991EL at MDIO address
  * 0x1f. The driver knows neither of them yet.
  */
+
+/* The 2.5G socket, through the SerDes */
+&sysport1 {
+	phy-handle = <&wan_phy>;
+	phy-mode = "sgmii";
+	openwrt,netdev-name = "wan";
+	status = "okay";
+};
 
 &hsspi {
 	status = "okay";
