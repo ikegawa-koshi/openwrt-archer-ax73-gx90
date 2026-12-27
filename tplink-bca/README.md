@@ -11,11 +11,20 @@ OpenWrt for two TP-Link routers with Broadcom BCA chips:
 It is OpenWrt's pull request [#27323](https://github.com/openwrt/openwrt/pull/27323) by Ho Jie Feng, which adds the
 target `bcmbca`, at `de7a46674a`, with the two routers on top. Linux is 6.18.67.
 
-It is for people who want to help or to port another router. It was tested on one Archer AX73 v1 and one Archer GX90 v1,
-for hours and not for weeks. You need a serial console to install it, and you should be able to recover the router
-without this page. There are only sources here: no images and no vendor files ([FIRMWARE.md](FIRMWARE.md)).
+It is for people who want to help or to port another router. You need a serial console to install it, and you should be
+able to recover the router without this page. There are only sources here: no images and no vendor files
+([FIRMWARE.md](FIRMWARE.md)).
 
-Report problems here, not to OpenWrt.
+**Tested on 27 December 2026** on one Archer AX73 v1 and one Archer GX90 v1, for hours and not for weeks:
+
+- both: a build from a fresh clone, NAT in both directions, and an access point on 5 GHz with WPA2 and one client, an
+  Archer AX6000
+- AX73: `sysupgrade` with the settings kept
+- GX90: NAT in both directions at the same time, UDP, 120 connections at once, and the sockets switched off and on under
+  load
+
+Report problems here, not to OpenWrt. The most useful things are the router and its version, what you did, and the
+output of `dmesg` and `logread`. Take out MAC addresses, serial numbers and passwords first.
 
 ---
 
@@ -41,17 +50,22 @@ offloading type: Hardware". It is for IPv4 TCP and UDP between the LAN sockets a
 PPPoE on the WAN. All other traffic goes through the software. The four LAN sockets of the GX90 share a link of 1 Gb/s
 to the chip, so its 2.5G socket cannot give them more than that together.
 
-The access points were tried with one client (an Archer AX6000) next to them, for about a minute each: the AX73 on
-channel 36 at 80 MHz, the GX90 on channel 100. WPA3 and many clients were not tried on these routers, nor were 160 MHz
-and radar detection on the AX73.
+The access points were on the air for about a minute each: the AX73 on channel 36 at 80 MHz, the GX90 on channel 100.
 
 **Channels of the GX90:** a filter on the board keeps the lower channels out of this radio, they belong to the second
 one, which has no driver yet. Channels 100 to 144 need radar detection. In Europe the radio listens for one minute before
 it starts at 80 MHz on channel 100, and for ten minutes at 160 MHz, because of the weather radars.
 
-**2.4 GHz:** the radio in the main chip needs the free driver `b67`, which is being written in
-[b43-next](https://github.com/aleferri/b43-next). It already runs on the AX73, but only at a short range. It is not in
-this tree.
+## What does not work yet
+
+- **2.4 GHz** on both routers, and the second 5 GHz radio of the GX90. They need the free driver `b67`, which is being
+  written in [b43-next](https://github.com/aleferri/b43-next). It already runs on the 2.4 GHz radio of the AX73, but only
+  at a short range. It is not in this tree.
+- **GX90:** installing OpenWrt into the flash, the LEDs and the LED button.
+- **Flow offloading in hardware** for IPv6, PPPoE and VLANs.
+
+Not tried on these routers: WPA3, many clients, long runs, and on the AX73 also 160 MHz, radar detection and a USB disk
+with this version.
 
 ## Building
 
@@ -65,7 +79,8 @@ tplink-bca/build.sh ax73
 
 It gets the vendor files from the vendors' own servers and checks them ([FIRMWARE.md](FIRMWARE.md)): 120 MB for the AX73,
 850 MB for the GX90. Then it gets the feeds, sets the configuration and builds. To change the configuration, run
-`make menuconfig` and then the command again.
+`make menuconfig` and then the command again. It takes about 20 GB of disk space, and the first time a while: 37 minutes
+here with five threads.
 
 The images are in `bin/targets/bcmbca/cortexa7_hwfpe/`:
 
@@ -76,17 +91,30 @@ The images are in `bin/targets/bcmbca/cortexa7_hwfpe/`:
 
 Do this first. It leaves the router as it is: without power it is back to what it had.
 
-1. Connect a serial console at 3.3 V, 115200 baud, 8N1. The pads are on the board, so the case has to come off.
-2. Give the PC the address 192.168.0.100/24, connect it to LAN socket 1, and serve the `.elf` with a TFTP server.
+1. Connect a serial console at 3.3 V, 115200 baud, 8N1. The pads are on the board, so the case has to come off. Where
+   they are on the AX73 is in the
+   [hardware notes of ax73-root-toolkit](https://github.com/gen1nya/ax73-root-toolkit/blob/HEAD/docs/01-hardware.md).
+   Check them with a multimeter before you connect anything.
+2. Connect the PC to LAN socket 1, give it the address 192.168.0.100/24, and serve the `.elf` with a TFTP server. On
+   Linux, as root (CARD is the network card, FOLDER holds the file):
+
+   ```sh
+   nmcli device set CARD managed no    # or NetworkManager takes the address away when the link goes down
+   ip addr add 192.168.0.100/24 dev CARD && ip link set CARD up
+   dnsmasq --no-daemon --conf-file=/dev/null --port=0 --user=root --bind-interfaces \
+       --listen-address=192.168.0.100 --enable-tftp --tftp-root=FOLDER
+   ```
+
 3. Switch the router on and press a key when CFE offers it, within a second. At the `CFE>` prompt:
 
    ```
    r 192.168.0.100:openwrt-bcmbca-cortexa7_hwfpe-tplink_archer-ax73-v1-initramfs.elf
    ```
 
-OpenWrt then has the address 192.168.1.1, and the console a shell. Started this way the 5 GHz radio works with the
-default calibration and a default MAC address: it reads its settings before OpenWrt can put those of your router in.
-From the flash it gets them in time.
+   For the GX90 it is the file with `archer-gx90-v1` in its name.
+
+Press Enter on the console for a shell. Started this way the 5 GHz radio works with the default calibration and a default
+MAC address: it reads its settings before OpenWrt can put those of your router in. From the flash it gets them in time.
 
 **In CFE use only `r` and `help`.** A wrong `w`, `f` or `e` overwrites the boot loader, and then only a programmer for
 the flash chip helps.
@@ -103,6 +131,13 @@ router (MAC address, calibration). The boot loader falls back to it when the fir
 From then on `sysupgrade` or LuCI does it.
 
 **Back to TP-Link's firmware:** `mtd erase bootfs && reboot` in OpenWrt. The boot loader then starts the second bank.
+
+## First start
+
+OpenWrt has the address 192.168.1.1, `root` has no password, and the Wi-Fi is off. Set a password first. To turn the
+Wi-Fi on, open Network, Wireless, Edit in LuCI, set your country under Advanced Settings and a key under Wireless
+Security, and then press Enable. The country is needed: without one the channels of the GX90 may not be used for an
+access point, and on the AX73 only channels 36 to 48 may.
 
 ## For ports to other routers
 
