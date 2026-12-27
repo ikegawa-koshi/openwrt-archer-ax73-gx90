@@ -14,9 +14,8 @@
  *
  * Register layout and init/stop sequences follow the Broadcom BCA U-Boot
  * driver (bcmbca_sysport_v2.c, bcm_ethsw_phy.c, brcm_rgmii.c). This driver
- * uses RDMA ring 0 with descriptors in DDR and four TDMA queues fed through
- * their descriptor write ports. The RDMA can only select a ring by MAC address
- * or Broadcom tag, so there is no RSS.
+ * uses RDMA ring 0 and four TDMA queues, all with descriptors in DDR. The RDMA
+ * can only select a ring by MAC address or Broadcom tag, so there is no RSS.
  */
 
 #include <linux/bitfield.h>
@@ -41,6 +40,7 @@
 #include <linux/udp.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
+#include <net/dsa.h>
 #include <net/netdev_queues.h>
 #include <net/page_pool/helpers.h>
 
@@ -83,9 +83,11 @@
 #define  TOPCTRL_RX_FLUSH		(SP_TOPCTRL + 0x04)
 #define  TOPCTRL_TX_FLUSH		(SP_TOPCTRL + 0x08)
 
+
 #define SP_RXCHK			0x0300
 #define  RXCHK_CONTROL			(SP_RXCHK + 0x00)
 #define   RXCHK_EN			BIT(0)
+#define   RXCHK_BRCM_TAG_EN		BIT(3)
 #define   RXCHK_IPV6_DUP_EXTHDR_EN	BIT(16)
 #define   RXCHK_PARSE_AUTH		BIT(23)
 #define   RXCHK_USE_IPV4DATALEN		BIT(24)
@@ -160,8 +162,6 @@
 #define  RDMA_DDR_DESC_RING_SIZE(r)	(SP_RDMA + 0x11b0 + (r) * 4)
 
 #define SP_TDMA				0x4000
-#define  TDMA_WRITE_PORT_LO(q)		(SP_TDMA + (q) * 8)
-#define  TDMA_WRITE_PORT_HI(q)		(SP_TDMA + (q) * 8 + 4)
 #define  TDMA_DESC_RING_CONTROL(q)	(SP_TDMA + 0x200 + (q) * 4)
 #define   TDMA_RING_EN			BIT(1)
 #define  TDMA_MAX_THRESHOLD(q)		(SP_TDMA + 0x380 + (q) * 4)
@@ -175,12 +175,17 @@
 #define   TDMA_MAP_IGNORE_STATUS	BIT(6)
 #define  TDMA_DDR_DESC_RING_START(i)	(SP_TDMA + 0x600 + (i) * 4)
 #define  TDMA_DDR_DESC_RING_SIZE(q)	(SP_TDMA + 0x700 + (q) * 4)
+/* Prefetch of a ring, the vendor's value */
+#define  TDMA_DDR_DESC_RING_CTRL(q)	(SP_TDMA + 0x780 + (q) * 4)
+#define   TDMA_DDR_DESC_RING_CTRL_VAL	0x808
 #define  TDMA_DDR_DESC_RING_PUSH_TIMER(q) (SP_TDMA + 0x800 + (q) * 4)
+#define   TDMA_DDR_DESC_RING_PUSH_VAL	0x10
 #define  TDMA_CONTROL			(SP_TDMA + 0x884)
 #define   TDMA_EN			BIT(0)
 #define   TDMA_TSB_EN			BIT(1)
 #define   TDMA_RING_CFG			BIT(19)
 #define   TDMA_ACB_EN			BIT(27)
+#define   TDMA_TPD_16B_EN		BIT(29)
 #define  TDMA_STATUS			(SP_TDMA + 0x888)
 #define   TDMA_STATUS_DISABLED		BIT(0)
 #define   TDMA_STATUS_LL_RAM_INIT_BUSY	BIT(1)
@@ -205,6 +210,7 @@
 #define SP_IRQ_RX			0
 #define SP_IRQ_TX			1
 #define SP_NUM_TXQ			4
+#define SP_NUM_TDMAQ			SP_NUM_TXQ
 
 /* DMA descriptor word 1, status bits as in the upstream bcmsysport.h */
 #define DESC_ADDR_HI			GENMASK(7, 0)
@@ -216,6 +222,26 @@
 #define DESC_SOP			BIT(16)
 #define DESC_EOP			BIT(17)
 #define DESC_LEN			GENMASK(31, 18)
+
+/*
+ * Transmit descriptor of 16 bytes. The second half is the transmit status block
+ * that shorter descriptors would need in front of each frame.
+ */
+struct bcmbca_sp_tx_desc {
+	__le32 addr;
+	__le32 status;
+	__le32 csum;
+	__le32 list;
+};
+
+#define DESC_CSUM_OFFSET		GENMASK(8, 0)
+#define DESC_CSUM_START			GENMASK(17, 9)
+#define DESC_CSUM_UDP			BIT(18)
+#define DESC_CSUM_LENGTH_VALID		BIT(19)
+
+/* The command list for the packet engine (SPE) that edits the frame */
+#define DESC_LIST_INDEX			GENMASK(31, 16)
+#define DESC_LIST_NONE			0xffff
 
 /* Receive status block (RSB32) in front of each frame */
 struct bcmbca_sp_rsb {
@@ -234,13 +260,6 @@ struct bcmbca_sp_rsb {
 #define RSB_INFO_UDP			BIT(22)
 #define RSB_INFO_TCP			BIT(23)
 
-/* Transmit status block in front of each frame */
-#define TSB_LEN				8
-#define TSB_CSUM_OFFSET			GENMASK(8, 0)
-#define TSB_CSUM_START			GENMASK(17, 9)
-#define TSB_CSUM_UDP			BIT(18)
-#define TSB_CSUM_LENGTH_VALID		BIT(19)
-
 #define SP_RX_RING_SIZE			512
 #define SP_RX_RING_BYTES	(SP_RX_RING_SIZE * 2 * sizeof(u32))
 #define SP_RX_LOCRAM_SIZE		128
@@ -251,6 +270,9 @@ struct bcmbca_sp_rsb {
 /* The status block, and the frame's headers as far as they fit */
 #define SP_RX_HEAD_LEN		L1_CACHE_ALIGN(sizeof(struct bcmbca_sp_rsb))
 #define SP_TX_RING_SIZE			128
+#define SP_TX_RING_BYTES (SP_TX_RING_SIZE * sizeof(struct bcmbca_sp_tx_desc))
+/* Descriptors of a ring that the TDMA keeps in its own memory */
+#define SP_TX_LOCRAM_SIZE		32
 #define SP_TX_STOP_THRESH		(MAX_SKB_FRAGS + 1)
 #define SP_TX_WAKE_THRESH		(2 * SP_TX_STOP_THRESH)
 /* Without FCS, has to fit one buffer */
@@ -278,6 +300,8 @@ struct bcmbca_sp_txq {
 	unsigned int id;
 	int irq;
 
+	struct bcmbca_sp_tx_desc *ring;
+	dma_addr_t ring_dma;
 	struct bcmbca_sp_tx_slot slots[SP_TX_RING_SIZE];
 	u16 prod ____cacheline_aligned_in_smp;
 	u16 cons ____cacheline_aligned_in_smp;
@@ -298,7 +322,6 @@ struct bcmbca_sp {
 	bool dma_stuck;
 	struct delayed_work reset_work;
 	spinlock_t umac_lock;	/* protects UMAC_CMD */
-	spinlock_t desc_lock;	/* protects the TDMA write ports */
 
 	struct page_pool *page_pool;
 	struct page *rx_pages[SP_RX_RING_SIZE];
@@ -541,6 +564,33 @@ static void bcmbca_sp_set_coalesce_regs(struct bcmbca_sp *priv)
 			 FIELD_PREP(DMA_INTR_USECS, priv->tx_usecs));
 }
 
+/* The switch behind this SYSTEMPORT puts a Broadcom tag into the frames */
+static bool bcmbca_sp_has_brcm_tag(struct bcmbca_sp *priv)
+{
+#if IS_ENABLED(CONFIG_NET_DSA)
+	return netdev_uses_dsa(priv->ndev) &&
+	       priv->ndev->dsa_ptr->tag_ops->proto == DSA_TAG_PROTO_BRCM;
+#else
+	return false;
+#endif
+}
+
+/* The TDMA only reads the ring once its queue is enabled */
+static void bcmbca_sp_tdma_ring_init(struct bcmbca_sp *priv, unsigned int q,
+				     dma_addr_t dma, unsigned int size)
+{
+	sp_write(priv, TDMA_DESC_RING_CONTROL(q), 0);
+	sp_write(priv, TDMA_DDR_DESC_RING_START(2 * q), lower_32_bits(dma));
+	sp_write(priv, TDMA_DDR_DESC_RING_START(2 * q + 1), upper_32_bits(dma));
+	sp_write(priv, TDMA_DDR_DESC_RING_SIZE(q), ilog2(size));
+	sp_write(priv, TDMA_DDR_DESC_RING_CTRL(q), TDMA_DDR_DESC_RING_CTRL_VAL);
+	sp_write(priv, TDMA_DDR_DESC_RING_PUSH_TIMER(q),
+		 TDMA_DDR_DESC_RING_PUSH_VAL);
+	sp_write(priv, TDMA_MAPPING(q), TDMA_MAP_IGNORE_STATUS);
+	sp_write(priv, TDMA_MAX_THRESHOLD(q),
+		 FIELD_PREP(TDMA_MAX_THRESHOLD_MAX, SP_TX_LOCRAM_SIZE));
+}
+
 static void bcmbca_sp_dma_init(struct bcmbca_sp *priv)
 {
 	unsigned int i, q;
@@ -555,6 +605,7 @@ static void bcmbca_sp_dma_init(struct bcmbca_sp *priv)
 	 * headers, and leaves tunnels alone, whose inner length is not checked.
 	 */
 	sp_write(priv, RXCHK_CONTROL,
+		 (bcmbca_sp_has_brcm_tag(priv) ? RXCHK_BRCM_TAG_EN : 0) |
 		 RXCHK_EN | RXCHK_IPV6_DUP_EXTHDR_EN | RXCHK_PARSE_AUTH |
 		 RXCHK_USE_IPV4DATALEN | RXCHK_USE_IPV6DATALEN);
 
@@ -577,18 +628,10 @@ static void bcmbca_sp_dma_init(struct bcmbca_sp *priv)
 	priv->rx_discards = FIELD_GET(RDMA_PINDEX_DISCARDS,
 				      sp_read(priv, RDMA_PINDEX(0)));
 
-	/* TDMA queues, fed through their descriptor write ports */
+	/* TDMA queues, descriptors in DDR */
 	for (q = 0; q < SP_NUM_TXQ; q++) {
-		sp_write(priv, TDMA_DESC_RING_CONTROL(q), TDMA_RING_EN);
-		sp_write(priv, TDMA_PROD_CONS(q), 0);
-		sp_write(priv, TDMA_DDR_DESC_RING_START(2 * q), 0);
-		sp_write(priv, TDMA_DDR_DESC_RING_START(2 * q + 1), 0);
-		sp_write(priv, TDMA_MAPPING(q), TDMA_MAP_IGNORE_STATUS);
-		sp_write(priv, TDMA_DDR_DESC_RING_PUSH_TIMER(q), 1);
-		sp_write(priv, TDMA_DDR_DESC_RING_SIZE(q), 0);
-		sp_write(priv, TDMA_MAX_THRESHOLD(q),
-			 FIELD_PREP(TDMA_MAX_THRESHOLD_MAX, SP_TX_RING_SIZE) |
-			 FIELD_PREP(TDMA_MAX_THRESHOLD_HYST, 1));
+		bcmbca_sp_tdma_ring_init(priv, q, priv->txqs[q].ring_dma,
+					 SP_TX_RING_SIZE);
 		priv->txqs[q].prod = 0;
 		priv->txqs[q].cons = 0;
 	}
@@ -598,14 +641,15 @@ static void bcmbca_sp_dma_init(struct bcmbca_sp *priv)
 	/* Round robin, all queues are in the first group */
 	sp_write(priv, TDMA_TIER2_ARB_CTRL, 1);
 	sp_write(priv, TDMA_TIER1_ARB_CTRL, 1);
-	sp_write(priv, TDMA_TIER1_ARB_QUEUE_EN, GENMASK(SP_NUM_TXQ - 1, 0));
+	sp_write(priv, TDMA_TIER1_ARB_QUEUE_EN, GENMASK(SP_NUM_TDMAQ - 1, 0));
 
-	sp_maskset(priv, TDMA_CONTROL, TDMA_RING_CFG | TDMA_ACB_EN,
-		   TDMA_TSB_EN);
+	sp_maskset(priv, TDMA_CONTROL, TDMA_ACB_EN | TDMA_TSB_EN,
+		   TDMA_RING_CFG | TDMA_TPD_16B_EN);
 }
 
 static int bcmbca_sp_dma_enable(struct bcmbca_sp *priv)
 {
+	unsigned int q;
 	int err;
 
 	sp_maskset(priv, RDMA_CONTROL, 0, RDMA_EN);
@@ -615,8 +659,18 @@ static int bcmbca_sp_dma_enable(struct bcmbca_sp *priv)
 		return err;
 
 	sp_maskset(priv, TDMA_CONTROL, 0, TDMA_EN);
-	return bcmbca_sp_wait(priv, TDMA_STATUS, TDMA_STATUS_DISABLED |
-			      TDMA_STATUS_LL_RAM_INIT_BUSY, 0);
+	err = bcmbca_sp_wait(priv, TDMA_STATUS, TDMA_STATUS_DISABLED |
+			     TDMA_STATUS_LL_RAM_INIT_BUSY, 0);
+	if (err)
+		return err;
+
+	/* The flush in hw_stop leaves the producer index as it was */
+	for (q = 0; q < SP_NUM_TDMAQ; q++) {
+		sp_write(priv, TDMA_PROD_CONS(q), 0);
+		sp_write(priv, TDMA_DESC_RING_CONTROL(q), TDMA_RING_EN);
+	}
+
+	return 0;
 }
 
 /*
@@ -641,7 +695,7 @@ static int bcmbca_sp_hw_stop(struct bcmbca_sp *priv)
 		return err;
 
 	/* TX: the MAC takes the frames that are still queued */
-	for (q = 0; q < SP_NUM_TXQ; q++) {
+	for (q = 0; q < SP_NUM_TDMAQ; q++) {
 		err = readl_poll_timeout(priv->base + TDMA_PROD_CONS(q),
 					 val, FIELD_GET(TDMA_PROD, val) ==
 					 FIELD_GET(TDMA_CONS, val), 10, 100000);
@@ -663,7 +717,7 @@ static int bcmbca_sp_hw_stop(struct bcmbca_sp *priv)
 	sp_write(priv, TOPCTRL_TX_FLUSH, 1);
 	fsleep(100);
 	sp_maskset(priv, RDMA_LOCRAM_DESCRING_SIZE(0), RDMA_RING_EN, 0);
-	for (q = 0; q < SP_NUM_TXQ; q++)
+	for (q = 0; q < SP_NUM_TDMAQ; q++)
 		sp_maskset(priv, TDMA_DESC_RING_CONTROL(q), TDMA_RING_EN, 0);
 	sp_write(priv, TOPCTRL_RX_FLUSH, 0);
 	sp_write(priv, TOPCTRL_TX_FLUSH, 0);
@@ -973,7 +1027,7 @@ static void bcmbca_sp_tx_reclaim(struct bcmbca_sp_txq *txq, int budget)
 		bcmbca_sp_tx_unmap(priv->dev, slot);
 		if (slot->skb) {
 			packets++;
-			bytes += slot->skb->len - TSB_LEN;
+			bytes += slot->skb->len;
 			napi_consume_skb(slot->skb, budget);
 		}
 		cons++;
@@ -1018,42 +1072,30 @@ static void bcmbca_sp_tx_free(struct bcmbca_sp_txq *txq)
 	}
 }
 
-/* Puts the status block in front of the frame, returns the descriptor flags */
-static int bcmbca_sp_tx_tsb(struct sk_buff *skb)
+/* Has the checksum filled in, returns the flag for the descriptor */
+static int bcmbca_sp_tx_csum(struct sk_buff *skb, u32 *csum)
 {
-	u32 info = 0, flags = 0;
-	__le32 *tsb;
-	int err;
+	unsigned int start, offset;
 
-	if (skb->ip_summed == CHECKSUM_PARTIAL) {
-		unsigned int start = skb_checksum_start_offset(skb);
-		unsigned int offset = start + skb->csum_offset;
+	*csum = 0;
+	if (skb->ip_summed != CHECKSUM_PARTIAL)
+		return 0;
 
-		/* The hardware only handles even positions */
-		if (unlikely(offset > FIELD_MAX(TSB_CSUM_OFFSET) ||
-			     (start | offset) & 1)) {
-			err = skb_checksum_help(skb);
-			if (err)
-				return err;
-		} else {
-			info = FIELD_PREP(TSB_CSUM_START, start) |
-			       FIELD_PREP(TSB_CSUM_OFFSET, offset) |
-			       TSB_CSUM_LENGTH_VALID;
-			if (skb->csum_offset == offsetof(struct udphdr, check))
-				info |= TSB_CSUM_UDP;
-			flags = DESC_TX_L4_CSUM;
-		}
-	}
+	start = skb_checksum_start_offset(skb);
+	offset = start + skb->csum_offset;
 
-	err = skb_cow_head(skb, TSB_LEN);
-	if (err)
-		return err;
+	/* The hardware only handles even positions */
+	if (unlikely(offset > FIELD_MAX(DESC_CSUM_OFFSET) ||
+		     (start | offset) & 1))
+		return skb_checksum_help(skb);
 
-	tsb = skb_push(skb, TSB_LEN);
-	put_unaligned_le32(info, &tsb[0]);
-	put_unaligned_le32(0, &tsb[1]);
+	*csum = FIELD_PREP(DESC_CSUM_START, start) |
+		FIELD_PREP(DESC_CSUM_OFFSET, offset) |
+		DESC_CSUM_LENGTH_VALID;
+	if (skb->csum_offset == offsetof(struct udphdr, check))
+		*csum |= DESC_CSUM_UDP;
 
-	return flags;
+	return DESC_TX_L4_CSUM;
 }
 
 static int bcmbca_sp_tx_map(struct bcmbca_sp_txq *txq, struct sk_buff *skb)
@@ -1102,8 +1144,9 @@ static netdev_tx_t bcmbca_sp_start_xmit(struct sk_buff *skb,
 	struct netdev_queue *nq = netdev_get_tx_queue(ndev, txq->id);
 	unsigned int i, nr_frags, len;
 	u16 prod = txq->prod;
-	unsigned long irqflags;
+	bool kick;
 	int flags;
+	u32 csum;
 
 	if (unlikely(bcmbca_sp_tx_avail(txq) < SP_TX_STOP_THRESH)) {
 		netif_tx_stop_queue(nq);
@@ -1120,22 +1163,17 @@ static netdev_tx_t bcmbca_sp_start_xmit(struct sk_buff *skb,
 	len = skb->len;
 	skb_tx_timestamp(skb);
 
-	flags = bcmbca_sp_tx_tsb(skb);
+	flags = bcmbca_sp_tx_csum(skb, &csum);
 	if (flags < 0 || bcmbca_sp_tx_map(txq, skb))
 		goto err_free;
 	nr_frags = skb_shinfo(skb)->nr_frags;
 
-	netdev_tx_sent_queue(nq, len);
-	/* The completion may run as soon as the first descriptor is written */
-	WRITE_ONCE(txq->prod, prod + nr_frags + 1);
-
-	/* All write ports share the latch of the first word */
-	spin_lock_irqsave(&priv->desc_lock, irqflags);
-	for (i = 0; i <= nr_frags; i++) {
-		struct bcmbca_sp_tx_slot *slot;
+	for (i = 0; i <= nr_frags; i++, prod++) {
+		unsigned int idx = prod % SP_TX_RING_SIZE;
+		struct bcmbca_sp_tx_slot *slot = &txq->slots[idx];
+		struct bcmbca_sp_tx_desc *desc = &txq->ring[idx];
 		u32 val;
 
-		slot = &txq->slots[(prod + i) % SP_TX_RING_SIZE];
 		val = FIELD_PREP(DESC_LEN, slot->len) |
 		      FIELD_PREP(DESC_ADDR_HI, upper_32_bits(slot->dma));
 		if (!i)
@@ -1143,15 +1181,21 @@ static netdev_tx_t bcmbca_sp_start_xmit(struct sk_buff *skb,
 		if (i == nr_frags)
 			val |= DESC_EOP;
 
-		/* The TDMA takes it with the write of the second word */
-		sp_write(priv, TDMA_WRITE_PORT_LO(txq->id),
-			 lower_32_bits(slot->dma));
-		sp_write(priv, TDMA_WRITE_PORT_HI(txq->id), val);
+		desc->addr = cpu_to_le32(lower_32_bits(slot->dma));
+		desc->status = cpu_to_le32(val);
+		desc->csum = cpu_to_le32(csum);
+		desc->list = cpu_to_le32(FIELD_PREP(DESC_LIST_INDEX,
+						    DESC_LIST_NONE));
 	}
-	spin_unlock_irqrestore(&priv->desc_lock, irqflags);
+	WRITE_ONCE(txq->prod, prod);
 
+	kick = __netdev_tx_sent_queue(nq, len, netdev_xmit_more());
 	netif_txq_maybe_stop(nq, bcmbca_sp_tx_avail(txq), SP_TX_STOP_THRESH,
 			     SP_TX_WAKE_THRESH);
+
+	/* The TDMA only looks at the descriptors once it gets the index */
+	if (kick || netif_xmit_stopped(nq))
+		sp_write(priv, TDMA_PROD_CONS(txq->id), prod);
 
 	return NETDEV_TX_OK;
 
@@ -1159,6 +1203,9 @@ err_free:
 	dev_kfree_skb_any(skb);
 err_drop:
 	dev_core_stats_tx_dropped_inc(ndev);
+	/* Frames before this one may still wait for it */
+	if (!netdev_xmit_more())
+		sp_write(priv, TDMA_PROD_CONS(txq->id), prod);
 	return NETDEV_TX_OK;
 }
 
@@ -1700,14 +1747,49 @@ static int bcmbca_sp_rgmii_init(struct bcmbca_sp *priv, u32 id)
 	return 0;
 }
 
-static void bcmbca_sp_free_rx_ring(void *data)
+static void bcmbca_sp_free_rings(void *data)
 {
 	struct bcmbca_sp *priv = data;
+	unsigned int q;
 
-	/* Rather leak the ring too than free memory the RDMA may access */
-	if (!priv->dma_stuck)
-		dma_free_coherent(priv->dev, SP_RX_RING_BYTES, priv->rx_ring,
-				  priv->rx_ring_dma);
+	/* Rather leak the rings too than free memory the DMA may access */
+	if (priv->dma_stuck)
+		return;
+
+	dma_free_coherent(priv->dev, SP_RX_RING_BYTES, priv->rx_ring,
+			  priv->rx_ring_dma);
+	for (q = 0; q < SP_NUM_TXQ; q++)
+		dma_free_coherent(priv->dev, SP_TX_RING_BYTES,
+				  priv->txqs[q].ring, priv->txqs[q].ring_dma);
+}
+
+static int bcmbca_sp_alloc_rings(struct bcmbca_sp *priv)
+{
+	unsigned int q;
+
+	priv->rx_ring = dma_alloc_coherent(priv->dev, SP_RX_RING_BYTES,
+					   &priv->rx_ring_dma, GFP_KERNEL);
+	if (!priv->rx_ring)
+		return -ENOMEM;
+
+	for (q = 0; q < SP_NUM_TXQ; q++) {
+		struct bcmbca_sp_txq *txq = &priv->txqs[q];
+
+		txq->ring = dma_alloc_coherent(priv->dev, SP_TX_RING_BYTES,
+					       &txq->ring_dma, GFP_KERNEL);
+		if (!txq->ring)
+			goto err_free;
+	}
+
+	return devm_add_action_or_reset(priv->dev, bcmbca_sp_free_rings, priv);
+
+err_free:
+	while (q--)
+		dma_free_coherent(priv->dev, SP_TX_RING_BYTES,
+				  priv->txqs[q].ring, priv->txqs[q].ring_dma);
+	dma_free_coherent(priv->dev, SP_RX_RING_BYTES, priv->rx_ring,
+			  priv->rx_ring_dma);
+	return -ENOMEM;
 }
 
 static void bcmbca_sp_destroy_phylink(void *data)
@@ -1774,7 +1856,6 @@ static int bcmbca_sp_probe(struct platform_device *pdev)
 	priv->dev = dev;
 	priv->ndev = ndev;
 	spin_lock_init(&priv->umac_lock);
-	spin_lock_init(&priv->desc_lock);
 	priv->rx_frames = SP_RX_FRAMES;
 	priv->rx_usecs = SP_RX_USECS;
 	priv->tx_frames = SP_TX_FRAMES;
@@ -1815,11 +1896,7 @@ static int bcmbca_sp_probe(struct platform_device *pdev)
 	if (err)
 		return dev_err_probe(dev, err, "failed to set DMA mask\n");
 
-	priv->rx_ring = dma_alloc_coherent(dev, SP_RX_RING_BYTES,
-					   &priv->rx_ring_dma, GFP_KERNEL);
-	if (!priv->rx_ring)
-		return -ENOMEM;
-	err = devm_add_action_or_reset(dev, bcmbca_sp_free_rx_ring, priv);
+	err = bcmbca_sp_alloc_rings(priv);
 	if (err)
 		return err;
 
@@ -1837,9 +1914,8 @@ static int bcmbca_sp_probe(struct platform_device *pdev)
 	/* 1982, a DSA tag (e.g. 8 bytes for rtl8_4) is part of the MTU */
 	ndev->max_mtu = SP_MAX_FRAME_LEN - ETH_HLEN - 2 * VLAN_HLEN;
 	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
-	/* The status block goes into the skb */
+	/* Short frames are padded */
 	ndev->priv_flags &= ~IFF_TX_SKB_SHARING;
-	ndev->needed_headroom = TSB_LEN;
 	ndev->vlan_features = NETIF_F_SG | NETIF_F_HW_CSUM;
 	ndev->hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_RXCSUM |
 			    NETIF_F_RXHASH;
