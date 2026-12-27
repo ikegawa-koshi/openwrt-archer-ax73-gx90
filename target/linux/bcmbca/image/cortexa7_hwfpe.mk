@@ -79,7 +79,7 @@ define Device/tplink_archer-gx90-v1
   DEVICE_VARIANT := v1
   KERNEL := kernel-bin
   IMAGES :=
-  DEVICE_PACKAGES := bcm43684-firmware bcm5499x-firmware iwinfo \
+  DEVICE_PACKAGES := bcm43684-firmware bcm5499x-firmware iwinfo kmod-b67 \
 	kmod-nft-offload kmod-usb-ohci kmod-usb2 kmod-usb3 \
 	kmod-usb-ledtrig-usbport wireless-regdb wpad-mbedtls
 endef

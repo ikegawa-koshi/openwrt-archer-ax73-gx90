@@ -39,6 +39,8 @@ tplink_wifi() {
 			;;
 		tplink,archer-gx90-v1)
 			tplink_wifi_nvram "brcm/brcmfmac43684-pcie.$board.txt" 6600 2 3
+			tplink_wifi_nvram "b67/$board-2g.txt" 6600 0 -2
+			tplink_wifi_nvram "b67/$board-5g.txt" 6600 1 -1
 			;;
 		esac
 	)

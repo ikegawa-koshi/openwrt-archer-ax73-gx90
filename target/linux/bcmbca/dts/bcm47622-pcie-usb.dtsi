@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 /*
- * PCIe and USB host of the BCM47622 family (BCM47622, BCM6755). Both blocks are
- * the ones of the BCM63178; only their places in the power controller differ.
+ * PCIe, USB host and radios of the BCM47622 family (BCM47622, BCM6755). The
+ * blocks are the ones of the BCM63178; only their places in the power controller
+ * differ.
  */
 
 #include <dt-bindings/phy/phy.h>
@@ -85,4 +86,38 @@
 		power-domains = <&pmb_power BCM6755_PD_PCIE0>;
 		status = "disabled";
 	};
+};
+
+/*
+ * The two radios (802.11ax, two antennas each): 2.4 GHz and 5 GHz. The nodes of
+ * bcm47622.dtsi are for the bcma of the kernel, these are for the b67 driver.
+ */
+&wlan0 {
+	compatible = "brcm,bcm47622-wlan-bus-axi";
+	reg = <0x85000000 0x1000000>;
+	/delete-property/ ranges;
+	/delete-property/ #address-cells;
+	/delete-property/ #size-cells;
+	/delete-property/ #interrupt-cells;
+	/delete-property/ interrupt-map-mask;
+	/delete-property/ interrupt-map;
+	interrupts = <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 48 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "d11mac", "m2mdma";
+	power-domains = <&pmb_power BCM6755_PD_WLAN0>;
+};
+
+&wlan1 {
+	compatible = "brcm,bcm47622-wlan-bus-axi";
+	reg = <0x86000000 0x1000000>;
+	/delete-property/ ranges;
+	/delete-property/ #address-cells;
+	/delete-property/ #size-cells;
+	/delete-property/ #interrupt-cells;
+	/delete-property/ interrupt-map-mask;
+	/delete-property/ interrupt-map;
+	interrupts = <GIC_SPI 51 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 52 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "d11mac", "m2mdma";
+	power-domains = <&pmb_power BCM6755_PD_WLAN1>;
 };

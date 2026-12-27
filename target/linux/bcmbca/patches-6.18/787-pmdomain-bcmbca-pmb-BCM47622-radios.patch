@@ -1,0 +1,116 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] pmdomain: bcmbca-pmb: BCM47622: add the radios
+
+Each of the two radios inside the SoC has three blocks in the power controller,
+the 802.11 core and one for each chain. As the vendor's pmc_wlan_power_up()
+does, bit 0 of their control register is cleared when they are on.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/pmdomain/bcm/bcmbca-pmb.c
++++ b/drivers/pmdomain/bcm/bcmbca-pmb.c
+@@ -29,6 +29,8 @@
+ /* Block control, in PMB words: the PCIe SerDes has a power-down bit in it */
+ #define BCM47622_SR_CONTROL		5
+ #define BCM47622_SR_PCIE_IDDQ		BIT(2)
++/* Set in the blocks of the WLAN while they are off */
++#define BCM47622_SR_WLAN_OFF		BIT(0)
+ 
+ struct bcmbca_pmb_power_block {
+ 	u8 bus;
+@@ -42,6 +44,7 @@
+ 	unsigned int num_blocks;
+ 	unsigned int flags;
+ 	bool pcie_iddq;
++	bool wlan;
+ };
+ 
+ struct bcmbca_pmb_power_variant {
+@@ -111,6 +114,13 @@
+ /* The chip reports four zones, one more than the vendor's header. It is xHCI. */
+ static const struct bcmbca_pmb_power_block bcm47622_usb[] = { { 0, 4, 4 } };
+ static const struct bcmbca_pmb_power_block bcm47622_pcie0[] = { { 1, 17, 1 } };
++/* The 802.11 core and the two chains of each radio */
++static const struct bcmbca_pmb_power_block bcm47622_wlan0[] = {
++	{ 0, 5, 1 }, { 0, 6, 1 }, { 0, 7, 1 },
++};
++static const struct bcmbca_pmb_power_block bcm47622_wlan1[] = {
++	{ 0, 8, 1 }, { 0, 9, 1 }, { 0, 10, 1 },
++};
+ 
+ static const struct bcmbca_pmb_power_data bcm47622_domains[] = {
+ 	[BCM6755_PD_CRYPTO] = {
+@@ -129,6 +139,18 @@
+ 		.num_blocks = ARRAY_SIZE(bcm47622_pcie0),
+ 		.pcie_iddq = true,
+ 	},
++	[BCM6755_PD_WLAN0] = {
++		.name = "wlan0",
++		.blocks = bcm47622_wlan0,
++		.num_blocks = ARRAY_SIZE(bcm47622_wlan0),
++		.wlan = true,
++	},
++	[BCM6755_PD_WLAN1] = {
++		.name = "wlan1",
++		.blocks = bcm47622_wlan1,
++		.num_blocks = ARRAY_SIZE(bcm47622_wlan1),
++		.wlan = true,
++	},
+ };
+ 
+ static const struct bcmbca_pmb_power_variant bcm47622_power_variant = {
+@@ -180,6 +202,24 @@
+ 	return ret;
+ }
+ 
++static int bcmbca_pmb_wlan_control(struct bcmbca_pmb_power_domain *pd, bool off)
++{
++	const struct bcmbca_pmb_power_block *block;
++	unsigned int i;
++	int ret;
++
++	for (i = 0; pd->data->wlan && i < pd->data->num_blocks; i++) {
++		block = &pd->data->blocks[i];
++		ret = regmap_write(pd->regmap,
++				   BCMBCA_PMB_REG(block->bus, block->device, BCM47622_SR_CONTROL),
++				   off ? BCM47622_SR_WLAN_OFF : 0);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static int bcmbca_pmb_power_on(struct generic_pm_domain *genpd)
+ {
+ 	struct bcmbca_pmb_power_domain *pd = container_of(genpd, typeof(*pd), genpd);
+@@ -216,7 +256,8 @@
+ 				goto rollback;
+ 		}
+ 	}
+-	return bcmbca_pmb_pcie_iddq(pd, false);
++	ret = bcmbca_pmb_pcie_iddq(pd, false);
++	return ret ?: bcmbca_pmb_wlan_control(pd, false);
+ 
+ rollback:
+ 	dev_err(pd->dev, "%s power-up failed at bus %u device %u zone %u: %d\n",
+@@ -239,6 +280,8 @@
+ 	int ret;
+ 
+ 	ret = bcmbca_pmb_pcie_iddq(pd, true);
++	if (!ret)
++		ret = bcmbca_pmb_wlan_control(pd, true);
+ 	if (ret)
+ 		return ret;
+ 
+--- a/include/dt-bindings/power/brcm,bcm6755-pmb.h
++++ b/include/dt-bindings/power/brcm,bcm6755-pmb.h
+@@ -8,5 +8,8 @@
+ #define BCM6755_PD_USB		1
+ /* PCIe controller and its SerDes (bus 1, device 17, one zone) */
+ #define BCM6755_PD_PCIE0	2
++/* Radios inside the SoC (bus 0, devices 5 to 7 and 8 to 10, one zone each) */
++#define BCM6755_PD_WLAN0	3
++#define BCM6755_PD_WLAN1	4
+ 
+ #endif

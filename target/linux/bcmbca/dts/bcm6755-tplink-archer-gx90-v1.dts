@@ -264,6 +264,15 @@
 };
 
 /* A USB 3.0 and a USB 2.0 socket */
+/* The radios in the SoC: 2.4 GHz, and 5 GHz on the channels below 100 */
+&wlan0 {
+	status = "okay";
+};
+
+&wlan1 {
+	status = "okay";
+};
+
 &usb_phy {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pins_usb0_pwr>, <&pins_usb1_pwr>;

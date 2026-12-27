@@ -6,6 +6,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
 
+#include <dt-bindings/power/brcm,bcm6755-pmb.h>
 #include "broadcom/bcm47622.dtsi"
 
 / {
@@ -382,9 +383,11 @@
 };
 
 &wlan0 {
+	power-domains = <&pmb_power BCM6755_PD_WLAN0>;
 	status = "okay";
 };
 
 &wlan1 {
+	power-domains = <&pmb_power BCM6755_PD_WLAN1>;
 	status = "okay";
 };
