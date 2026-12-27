@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+#include "bcm6750.dtsi"
+
+/ {
+	model = "TP-Link Archer AX73 v1";
+	compatible = "tplink,archer-ax73-v1", "brcm,bcm6750", "brcm,bcm63178", "brcm,bcmbca";
+
+	aliases {
+		serial0 = &uart0;
+		ethernet0 = &sysport0;
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x20000000>;
+	};
+
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <20>;
+
+		button-reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+		};
+
+		button-led {
+			label = "led";
+			linux,code = <KEY_LIGHTS_TOGGLE>;
+			gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+		};
+
+		button-wps {
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
+		};
+
+		button-wifi {
+			label = "wifi";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio0 24 GPIO_ACTIVE_LOW>;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+/* GPIOs 64 to 95: 83 is the overcurrent signal of the USB port, 84 its power */
+&gpio2 {
+	status = "okay";
+};
+
+/* reg is the channel of the LED controller, not the pin */
+&leds {
+	compatible = "brcm,bcm63178-leds";
+	reg = <0x3000 0x444>;
+	status = "okay";
+
+	led@2 {
+		reg = <2>;
+		label = "wan:blue";
+		active-low;
+	};
+
+	led@f {
+		reg = <15>;
+		label = "wlan5g";
+		active-low;
+	};
+
+	led@10 {
+		reg = <16>;
+		label = "usb";
+		active-low;
+	};
+
+	led@12 {
+		reg = <18>;
+		label = "wan:amber";
+		active-low;
+	};
+
+	led@13 {
+		reg = <19>;
+		label = "wlan2g";
+		active-low;
+	};
+
+	led@1b {
+		reg = <27>;
+		label = "wps";
+		active-low;
+	};
+
+	led@1c {
+		reg = <28>;
+		label = "lan";
+		active-low;
+	};
+
+	led_power: led@1f {
+		reg = <31>;
+		label = "power";
+		active-low;
+		default-state = "on";
+	};
+};
+
+&sysport0 {
+	status = "okay";
+};
+
+&sf2_mdio {
+	status = "okay";
+};
+
+&sf2 {
+	status = "okay";
+};
+
+&sf2_port0 {
+	label = "lan4";
+};
+
+&sf2_port1 {
+	label = "lan3";
+};
+
+&sf2_port2 {
+	label = "lan2";
+};
+
+&sf2_port3 {
+	label = "lan1";
+};
+
+&sf2_port4 {
+	label = "wan";
+};
+
+/* BCM43684, the 5 GHz radio, on a single Gen2 lane */
+&pcie0 {
+	dma-ranges = <0x02000000 0x0 0x00000000 0x00000000 0x0 0x20000000>;
+	brcm,clkreq-mode = "safe";
+	aspm-no-l0s;
+	status = "okay";
+};
+
+&usb_phy {
+	/* The power switch is on with a high level, overcurrent is active low */
+	brcm,ipp = <0>;
+	brcm,ioc = <1>;
+	status = "okay";
+};
+
+&ehci {
+	status = "okay";
+};
+
+&ohci {
+	status = "okay";
+};
+
+&xhci {
+	status = "okay";
+};
+
+&hsspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+
+		/*
+		 * OpenWrt is in the first of the two banks. The boot loader, the
+		 * vendor's system in the second bank and the data of the router
+		 * must stay as they are.
+		 */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "stock_nvram";
+				reg = <0x0000000 0x0100000>;
+				read-only;
+			};
+
+			partition@100000 {
+				label = "bootfs";
+				reg = <0x0100000 0x0800000>;
+			};
+
+			partition@900000 {
+				label = "ubi";
+				reg = <0x0900000 0x2f00000>;
+			};
+
+			partition@3800000 {
+				label = "stock_bank2";
+				reg = <0x3800000 0x3700000>;
+				read-only;
+			};
+
+			partition@6f00000 {
+				label = "stock_tp_data";
+				reg = <0x6f00000 0x0800000>;
+				read-only;
+			};
+
+			partition@7700000 {
+				label = "stock_data";
+				reg = <0x7700000 0x0800000>;
+				read-only;
+			};
+		};
+	};
+};

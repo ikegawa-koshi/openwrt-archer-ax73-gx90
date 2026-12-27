@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * TP-Link Archer GX90 v1. Not tested on the router yet: the pins and the wiring
+ * come from the board table in the GPL release (TP6755_AX90V1 in
+ * boardparms_47622.c) and from the log of the vendor's firmware.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+#include "broadcom/bcm47622.dtsi"
+
+/ {
+	model = "TP-Link Archer GX90 v1";
+	compatible = "tplink,archer-gx90-v1", "brcm,bcm6755", "brcm,bcm47622", "brcm,bcmbca";
+
+	aliases {
+		serial0 = &uart0;
+		ethernet0 = &sysport0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* The other CPUs wait here, in code of CFE, until they are started */
+		secondary-boot@0 {
+			reg = <0x00000000 0x00008000>;
+		};
+
+		pmc3-firmware@4000000 {
+			reg = <0x04000000 0x00100000>;
+			no-map;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <20>;
+
+		button-wifi {
+			label = "wifi";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio0 3 GPIO_ACTIVE_LOW>;
+		};
+
+		button-wps {
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+		};
+
+		button-reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
+		};
+
+		button-led {
+			label = "led";
+			linux,code = <KEY_LIGHTS_TOGGLE>;
+			gpios = <&gpio0 25 GPIO_ACTIVE_LOW>;
+		};
+	};
+};
+
+/* There is no PSCI in the CFE of this router */
+&{/psci} {
+	status = "disabled";
+};
+
+&CA7_0 {
+	enable-method = "brcm,bca-smp";
+};
+
+&CA7_1 {
+	enable-method = "brcm,bca-smp";
+	cpu-release-addr = <0xff800568>;
+};
+
+&CA7_2 {
+	enable-method = "brcm,bca-smp";
+	cpu-release-addr = <0xff800568>;
+};
+
+&CA7_3 {
+	enable-method = "brcm,bca-smp";
+	cpu-release-addr = <0xff800568>;
+};
+
+/* Locked to the secure world on the ASUS RT-AX55, not checked here */
+&rng {
+	status = "disabled";
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+/* An LP55231 with nine outputs. Which LED each of them drives is not known yet. */
+&i2c0 {
+	status = "okay";
+
+	led-controller@32 {
+		compatible = "ti,lp55231";
+		reg = <0x32>;
+		clock-mode = /bits/ 8 <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@0 {
+			reg = <0>;
+			chan-name = "d1";
+			led-cur = /bits/ 8 <0x14>;
+			max-cur = /bits/ 8 <0x20>;
+		};
+
+		led@1 {
+			reg = <1>;
+			chan-name = "d2";
+			led-cur = /bits/ 8 <0x14>;
+			max-cur = /bits/ 8 <0x20>;
+		};
+
+		led@2 {
+			reg = <2>;
+			chan-name = "d3";
+			led-cur = /bits/ 8 <0x14>;
+			max-cur = /bits/ 8 <0x20>;
+		};
+
+		led@3 {
+			reg = <3>;
+			chan-name = "d4";
+			led-cur = /bits/ 8 <0x14>;
+			max-cur = /bits/ 8 <0x20>;
+		};
+
+		led@4 {
+			reg = <4>;
+			chan-name = "d5";
+			led-cur = /bits/ 8 <0x14>;
+			max-cur = /bits/ 8 <0x20>;
+		};
+
+		led@5 {
+			reg = <5>;
+			chan-name = "d6";
+			led-cur = /bits/ 8 <0x14>;
+			max-cur = /bits/ 8 <0x20>;
+		};
+
+		led@6 {
+			reg = <6>;
+			chan-name = "d7";
+			led-cur = /bits/ 8 <0x14>;
+			max-cur = /bits/ 8 <0x20>;
+		};
+
+		led@7 {
+			reg = <7>;
+			chan-name = "d8";
+			led-cur = /bits/ 8 <0x14>;
+			max-cur = /bits/ 8 <0x20>;
+		};
+
+		led@8 {
+			reg = <8>;
+			chan-name = "d9";
+			led-cur = /bits/ 8 <0x14>;
+			max-cur = /bits/ 8 <0x20>;
+		};
+	};
+};
+
+&sysport_misc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pins_rgmii>, <&pins_rgmii_mdc>, <&pins_rgmii_mdio>;
+	status = "okay";
+};
+
+&pins_rgmii {
+	power-source = <3300>;
+};
+
+&gphy {
+	status = "disabled";
+};
+
+/* The four gigabit ports are on a BCM53134, sockets LAN1 to LAN4 = ports 3 to 0 */
+&mdio {
+	switch@1e {
+		compatible = "brcm,bcm53134";
+		reg = <0x1e>;
+		reset-gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				label = "lan4";
+			};
+
+			port@1 {
+				reg = <1>;
+				label = "lan3";
+			};
+
+			port@2 {
+				reg = <2>;
+				label = "lan2";
+			};
+
+			port@3 {
+				reg = <3>;
+				label = "lan1";
+			};
+
+			port@8 {
+				reg = <8>;
+				ethernet = <&sysport0>;
+				/* The SoC delays both clocks, the switch none */
+				phy-mode = "rgmii-id";
+
+				fixed-link {
+					speed = <1000>;
+					full-duplex;
+				};
+			};
+		};
+	};
+};
+
+&sysport0 {
+	phy-mode = "rgmii-id";
+	tx-internal-delay-ps = <2000>;
+	rx-internal-delay-ps = <2000>;
+	status = "okay";
+
+	fixed-link {
+		speed = <1000>;
+		full-duplex;
+	};
+};
+
+/*
+ * sysport1 goes to the 2.5G port: a SerDes and a BCM54991EL at MDIO address
+ * 0x1f. The driver knows neither of them yet.
+ */
+
+&hsspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+
+		/* Read only as long as OpenWrt runs from RAM */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "stock_nvram";
+				reg = <0x0000000 0x0100000>;
+				read-only;
+			};
+
+			partition@100000 {
+				label = "stock_bank1";
+				reg = <0x0100000 0x3700000>;
+				read-only;
+			};
+
+			partition@3800000 {
+				label = "stock_bank2";
+				reg = <0x3800000 0x3700000>;
+				read-only;
+			};
+
+			partition@6f00000 {
+				label = "stock_tp_data";
+				reg = <0x6f00000 0x0800000>;
+				read-only;
+			};
+
+			partition@7700000 {
+				label = "stock_data";
+				reg = <0x7700000 0x0800000>;
+				read-only;
+			};
+		};
+	};
+};
