@@ -22,19 +22,19 @@ Report problems here, not to OpenWrt.
 |---|---|---|
 | Cores, console, restart, watchdog | yes, 3 | yes, 4 |
 | LAN | yes, 1 Gb/s | yes, 1 Gb/s, one socket tried |
-| WAN | yes, 1 Gb/s | no: the 2.5G socket has no driver yet |
+| WAN | yes, 1 Gb/s | yes, 2.5 Gb/s: 2.1 Gb/s in and 1.7 Gb/s out, one core is the limit |
 | NAT | 940 Mb/s both ways with hardware flow offloading, a quarter of one core | not tried |
 | Flash | yes, OpenWrt in the first bank | read only, OpenWrt starts from RAM |
-| 5 GHz, BCM43684 | the firmware starts; access point see below | the firmware starts |
+| 5 GHz, BCM43684 | access point: 912 Mb/s to a client, 906 Mb/s from it (80 MHz) | the firmware starts, no access point tried |
 | 2.4 GHz, in the BCM6750 | no | no |
 | Second 5 GHz radio, in the BCM6755 | - | no |
-| USB | the controllers start | the controllers start |
+| USB | the controllers start | yes: USB 3.0 at 303 MB/s, USB 2.0 at 36 MB/s |
 | LEDs | yes | no |
-| Buttons | yes | not tried |
+| Buttons | yes | reset, Wi-Fi and WPS; the LED button not yet |
 | Temperature | yes | yes |
 
-**5 GHz on the AX73:** with an earlier kernel (7.4-rc3) and the same driver it ran as an access point on channel 36 at
-80 MHz, 920 Mb/s to a client and 926 Mb/s from it. On this version the access point has not been tried yet.
+The access point was tried with one client (an Archer AX6000) next to it, for less than a minute, on channel 36. WPA3,
+160 MHz, channels with radar detection and many clients were not tried on this router.
 
 **2.4 GHz:** the radio in the BCM6750 needs the free driver `b67`, which is being written in
 [b43-next](https://github.com/aleferri/b43-next). It already runs on the AX73, but only at a short range. It is not in
