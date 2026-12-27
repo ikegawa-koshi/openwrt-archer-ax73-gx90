@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mlody1212 <kudzo51@gmail.com>
-Date: Sun, 27 Dec 2026 17:27:16 +0100
-Subject: [PATCH 2/5] b67: take the power control data from a file for other
+Date: Sun, 27 Dec 2026 18:11:08 +0100
+Subject: [PATCH 2/7] b67: take the power control data from a file for other
  boards
 
 The tables of the power control and the setting of the power detector are those
@@ -15,9 +15,9 @@ other board. There is none for the 5 GHz radio of the BCM6755 yet.
 Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
  b67-next/b67.h    |  14 +++++
- b67-next/main.c   | 156 ++++++++++++++++++++++++++++++++++++++++++++++
+ b67-next/main.c   | 157 ++++++++++++++++++++++++++++++++++++++++++++++
  b67-next/phy_ax.c |  19 ++++--
- 3 files changed, 184 insertions(+), 5 deletions(-)
+ 3 files changed, 185 insertions(+), 5 deletions(-)
 
 diff --git a/b67-next/b67.h b/b67-next/b67.h
 index fee6220..757d579 100644
@@ -52,7 +52,7 @@ index fee6220..757d579 100644
  	u16 chanspec;
  	int power;			/* Its limit in dBm, INT_MAX if none */
 diff --git a/b67-next/main.c b/b67-next/main.c
-index c2bebfb..3bce359 100644
+index 33fe774..2ac3ce7 100644
 --- a/b67-next/main.c
 +++ b/b67-next/main.c
 @@ -26,6 +26,7 @@
@@ -63,7 +63,7 @@ index c2bebfb..3bce359 100644
  #include <linux/workqueue.h>
  #include <linux/kthread.h>
  #include <linux/sched.h>
-@@ -11252,6 +11253,159 @@ void b67_unprepare(struct b67_wl *wl)
+@@ -11252,6 +11253,160 @@ void b67_unprepare(struct b67_wl *wl)
  	b67_release_all_fw(wl);
  }
  
@@ -195,7 +195,8 @@ index c2bebfb..3bce359 100644
 +	err = of_property_read_string(of_root, "compatible", &machine);
 +	if (!err && b67_band_2g(wl)) {
 +		snprintf(name, sizeof(name), "b67/%s-2g.txt", machine);
-+		err = firmware_request_nowarn(&blob, name, dev);
++		/* Without the fallback, which waits for user space if there is no file */
++		err = request_firmware_direct(&blob, name, dev);
 +	} else {
 +		err = -ENOENT;	/* TODO: the 5 GHz radio */
 +	}
@@ -223,7 +224,7 @@ index c2bebfb..3bce359 100644
  /* The chanspec, the firmware and the DMA memory an up needs */
  int b67_prepare(struct b67_wl *wl)
  {
-@@ -11261,6 +11415,8 @@ int b67_prepare(struct b67_wl *wl)
+@@ -11261,6 +11416,8 @@ int b67_prepare(struct b67_wl *wl)
  	err = b67_chanspec(wl);
  	if (!err)
  		err = b67_request_all_fw(wl);

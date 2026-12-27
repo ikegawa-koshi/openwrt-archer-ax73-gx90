@@ -57,13 +57,10 @@ ax73)
 			"Archer AX73_V1_240407.zip")"
 		extract --ax73 "$file"
 	fi
-	if ! have ucode_mu130.fw || ! have ucode_mu130_1.fw; then
-		file="$(download $ASUS/RT-AX55 FW_RT_AX55_300438653244.zip)"
-		extract --rt-ax55 "$file"
-	fi
 	;;
 gx90)
-	if ! have archer-gx90-v1.txt; then
+	if ! have archer-gx90-v1.txt || ! have archer-gx90-v1-2g.txt ||
+	   ! have archer-gx90-v1-5g.txt; then
 		file="$(download $TPLINK/firmware/2025/202507/20250704 \
 			"gx90v1-up-ver1-2-3-P1[20250603-rel66228].zip")"
 		extract --gx90 "$file"
@@ -87,6 +84,10 @@ esac
 if ! have brcmfmac43684-pcie.bin; then
 	file="$(download $NETGEAR RAXE500-V1.2.14.114_2.0.67.zip)"
 	extract --raxe500 "$file"
+fi
+if ! have ucode_mu130.fw || ! have ucode_mu130_1.fw; then
+	file="$(download $ASUS/RT-AX55 FW_RT_AX55_300438653244.zip)"
+	extract --rt-ax55 "$file"
 fi
 
 ./scripts/feeds update -a

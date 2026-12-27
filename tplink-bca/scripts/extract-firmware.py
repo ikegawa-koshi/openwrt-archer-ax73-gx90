@@ -8,11 +8,11 @@ These files are proprietary and not in this repository (tplink-bca/FIRMWARE.md).
   --ax73 FILE     TP-Link Archer AX73 v1 firmware, the .zip or the .bin in it:
                   cferam.000, and the board data of both radios
   --gx90 FILE     TP-Link Archer GX90 v1 firmware, the .zip or the .bin in it:
-                  the board data of the second 5 GHz radio
+                  the board data of the three radios
   --raxe500 FILE  Netgear RAXE500 firmware V1.2.14.114, the .zip or the .chk in
                   it: the firmware of the BCM43684
   --rt-ax55 FILE  ASUS RT-AX55 firmware 3.0.0.4.386_53244, the .zip or the .w in
-                  it: the microcode of the 2.4 GHz radio of the AX73
+                  it: the microcode of the radios inside the BCM6750 and BCM6755
   --be900v2-gpl FILE
                   TP-Link Archer BE900 v2 GPL code, the .tar.gz ("-" reads it
                   from the standard input) or the directory it was unpacked to:
@@ -41,6 +41,8 @@ AX73_NVRAM = RADIO + ".tplink,archer-ax73-v1.txt"
 GX90_NVRAM = RADIO + ".tplink,archer-gx90-v1.txt"
 B67 = "package/firmware/b67-firmware/files/"
 AX73_NVRAM_2G = B67 + "tplink,archer-ax73-v1-2g.txt"
+GX90_NVRAM_2G = B67 + "tplink,archer-gx90-v1-2g.txt"
+GX90_NVRAM_5G = B67 + "tplink,archer-gx90-v1-5g.txt"
 PHY = "package/firmware/bcm5499x-firmware/files/bcm5499x-b0.bin"
 AX73_CFERAM = "dl/tplink-archer-ax73-v1-cferam.000"
 
@@ -182,7 +184,7 @@ def b67_files(wl):
     """
     objects = elf_objects(wl)
     names = {"vasip_11ax_2x2_pmw": "I", "vasip_11ax_2x2_dmw": "I", "smc1": "H"}
-    # The BCM6750 has the minor revision 0 of the 802.11 core, the BCM6755 has 1
+    # Minor revision 0 of the 802.11 core: AX73 and GX90. The RT-AX55 has 1.
     for minor in ("", "_1"):
         names.update({f"{name}130{minor}": "I" for name in ("ucode_mu", "ucodex_mu")})
         names.update({f"ax51{name}130{minor}": None
@@ -236,6 +238,8 @@ def main():
         d = load(args.gx90, ".bin")
         setting = from_squashfs(ubi_volume(d, 0), "etc/wlan/kernel_nvram.setting")
         out[GX90_NVRAM] = nvram(setting, "pci/1/1")
+        out[GX90_NVRAM_2G] = nvram(setting, "sb/0")
+        out[GX90_NVRAM_5G] = nvram(setting, "sb/1")
     if args.be900v2_gpl:
         d = from_gpl(args.be900v2_gpl, "blackfin_b0_firmware.bin")
         # The driver sends 32-bit words, the file has them in the other byte order

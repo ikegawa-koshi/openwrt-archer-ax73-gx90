@@ -1,21 +1,24 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mlody1212 <kudzo51@gmail.com>
-Date: Sun, 27 Dec 2026 17:24:51 +0100
-Subject: [PATCH 1/5] b67: support the BCM6750
+Date: Sun, 27 Dec 2026 18:11:08 +0100
+Subject: [PATCH 1/7] b67: support the BCM6750
 
 The WLAN block of the BCM6750, with the 2.4 GHz radio only, has the chip ID and
 the core revision of the one in the BCM6755. The minor revision of the 802.11
 core is 0 instead of 1, and there are microcode and initvals of its own for it.
+The BCM6755 of a TP-Link Archer GX90 has the minor revision 0, too.
 
 Tell the two apart by the minor revision, which is in the I/O status register of
-the core's wrapper, and take the node of the BCM6750 in the device tree.
+the core's wrapper. Take the nodes of both SoCs in the device tree by names of
+their own, too: the bcma of the kernel may be there for
+brcm,bcm6755-wlan-bus-axi, and it has no driver for the core.
 
 Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
  b67-next/b67.h           |  3 +++
  b67-next/main.c          | 46 +++++++++++++++++++++++++++-------------
- bcma-next/host_soc_bca.c |  4 ++++
- 3 files changed, 38 insertions(+), 15 deletions(-)
+ bcma-next/host_soc_bca.c |  8 +++++++
+ 3 files changed, 42 insertions(+), 15 deletions(-)
 
 diff --git a/b67-next/b67.h b/b67-next/b67.h
 index 83fa7ae..fee6220 100644
@@ -32,7 +35,7 @@ index 83fa7ae..fee6220 100644
  enum b67_fw_file {
  	B67_FW_UCODE,
 diff --git a/b67-next/main.c b/b67-next/main.c
-index d308cbe..c2bebfb 100644
+index d308cbe..33fe774 100644
 --- a/b67-next/main.c
 +++ b/b67-next/main.c
 @@ -62,10 +62,15 @@
@@ -96,7 +99,7 @@ index d308cbe..c2bebfb 100644
 -		.vasip_data	= "vasip_11ax_2x2_dmw",
 -		.smc		= "smc1",
 -		.chanspec	= { 0x1006, 0xd024 },	/* 6/20, 36/20 */
-+		/* BCM6755 */
++		/* BCM6755 of the ASUS RT-AX55 */
 +		B67_CHIP_AX51(1, "_1"),
  		/*
  		 * TODO: the most that the hardware takes. Two, as the stock
@@ -106,7 +109,7 @@ index d308cbe..c2bebfb 100644
  		 */
  		.max_dl_users	= 2,
 +	}, {
-+		/* BCM6750 */
++		/* BCM6750, BCM6755 of the TP-Link Archer GX90 */
 +		B67_CHIP_AX51(0, ""),
 +		.max_dl_users	= 2,
  	},
@@ -127,13 +130,17 @@ index d308cbe..c2bebfb 100644
  	}
  	return NULL;
 diff --git a/bcma-next/host_soc_bca.c b/bcma-next/host_soc_bca.c
-index e4fe56b..974a0db 100644
+index e4fe56b..be1c80f 100644
 --- a/bcma-next/host_soc_bca.c
 +++ b/bcma-next/host_soc_bca.c
-@@ -331,6 +331,10 @@ static const struct bcmn_host_soc_bca_data bcmn_host_soc_bca_bcm47622 = {
+@@ -331,6 +331,14 @@ static const struct bcmn_host_soc_bca_data bcmn_host_soc_bca_bcm47622 = {
  };
  
  static const struct of_device_id bcmn_host_soc_bca_of_match[] = {
++	{
++		.compatible = "brcm,bcm47622-wlan-bus-axi",
++		.data = &bcmn_host_soc_bca_bcm47622,
++	},
 +	{
 +		.compatible = "brcm,bcm6750-wlan-bus-axi",
 +		.data = &bcmn_host_soc_bca_bcm47622,

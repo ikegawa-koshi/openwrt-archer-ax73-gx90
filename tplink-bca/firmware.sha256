@@ -18,3 +18,5 @@ e61a0a3c3c87a5db15dc01b1228b92d75b1395dd68a76a7bd967d920457c9851  package/firmwa
 3675b535900fe75d217eb05f30816abd42111451e8dd6c6e4f120e68cd6987b1  package/firmware/b67-firmware/files/ucodex_mu130_1.fw
 50f083c70adc85191e4030cb64989377bbfe7d9276a40a6e1d8145846029e26d  package/firmware/b67-firmware/files/vasip_11ax_2x2_dmw.fw
 188f76bf5ffa0a17a64a37b9155dd5bf935af6b157bf0531a276f2946a9775fb  package/firmware/b67-firmware/files/vasip_11ax_2x2_pmw.fw
+5ed61428aa0ea97a8d9714faa2cb9d98b52df34edbf30c2645a65d8972e585be  package/firmware/b67-firmware/files/tplink,archer-gx90-v1-2g.txt
+1449a16bfc869752c1873d5c505aca852831bb7b159c4fa57a7a2afb635208fd  package/firmware/b67-firmware/files/tplink,archer-gx90-v1-5g.txt

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mlody1212 <kudzo51@gmail.com>
-Date: Sun, 27 Dec 2026 17:29:15 +0100
-Subject: [PATCH 4/5] b67: take a power level as that of both cores together
+Date: Sun, 27 Dec 2026 18:11:08 +0100
+Subject: [PATCH 4/7] b67: take a power level as that of both cores together
 
 mac80211's level is the least of the user's and of the regulatory domain's, and
 those are of all antennas together, as other drivers take them. b67 made it the

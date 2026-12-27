@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mlody1212 <kudzo51@gmail.com>
-Date: Sun, 27 Dec 2026 17:24:51 +0100
-Subject: [PATCH 3/5] b67: log the TX power loop on request
+Date: Sun, 27 Dec 2026 18:11:08 +0100
+Subject: [PATCH 3/7] b67: log the TX power loop on request
 
 For tests on a new board: the gain index and the measured power of each core,
 every ax_power_log milliseconds.
@@ -25,7 +25,7 @@ index 757d579..55a493b 100644
  	/* The level of the stations' records at a visit's start, in dBm */
  	int visit_power;
 diff --git a/b67-next/main.c b/b67-next/main.c
-index 3bce359..4f4850f 100644
+index 2ac3ce7..8e28ed7 100644
 --- a/b67-next/main.c
 +++ b/b67-next/main.c
 @@ -2600,6 +2600,42 @@ out:

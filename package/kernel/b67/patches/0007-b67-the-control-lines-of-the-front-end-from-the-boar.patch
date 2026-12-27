@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Dec 2026 18:29:14 +0100
+Subject: [PATCH 7/7] b67: the control lines of the front end from the board's
+ data
+
+The table with the lines of the front end is that of the ASUS RT-AX55, which has
+them set to receive past the amplifier while the radio is idle. The boards of
+the TP-Link Archer AX73 and GX90 have another map of the states: all lines are
+off then. Make the table from the data of the board, as the stock driver does.
+
+For the RT-AX55 it is the same as the driver's, in both bands.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+ b67-next/b67.h    |  1 +
+ b67-next/main.c   | 49 +++++++++++++++++++++++++++++++++++++++++++++++
+ b67-next/phy_ax.c |  7 +++++--
+ 3 files changed, 55 insertions(+), 2 deletions(-)
+
+diff --git a/b67-next/b67.h b/b67-next/b67.h
+index fc36855..72cba41 100644
+--- a/b67-next/b67.h
++++ b/b67-next/b67.h
+@@ -380,6 +380,7 @@ struct b67_board_band {
+ 
+ struct b67_board {
+ 	bool valid;
++	u16 femctrl[2][32];	/* Of each core: the lines of the front end */
+ 	struct b67_board_band band[B67_BOARD_BANDS];
+ };
+ 
+diff --git a/b67-next/main.c b/b67-next/main.c
+index a256725..c54f714 100644
+--- a/b67-next/main.c
++++ b/b67-next/main.c
+@@ -11382,6 +11382,53 @@ static u32 b67_board_shift(const char *text, const char *name)
+ 	return (u8)sign_extend32(v, 4) | (u8)sign_extend32(v >> 5, 4) << 8;
+ }
+ 
++/*
++ * The control lines of the front end, table 0x0a of each core: the board has the
++ * lines to send, to receive, to receive past the amplifier and to do neither,
++ * four bits for each core in a parameter. Bit 2 of swctrlmap4_cfg selects which
++ * of them the 16 states of a band get, 2.4 GHz first.
++ */
++static bool b67_board_femctrl(const char *text, bool is_2g, struct b67_board *b)
++{
++	static const char * const lines[] = { "TX", "RX", "RXByp", "misc" };
++	static const u8 states[2][16] = {
++		{ 3, 3, 1, 2, 3, 3, 1, 2, 3, 0, 3, 0, 3, 0, 3, 0 },
++		{ 2, 3, 1, 2, 2, 3, 1, 2, 2, 0, 2, 0, 2, 0, 2, 0 },
++	};
++	unsigned int band, core, i;
++	int cfg, v[4][2];
++	char key[32];
++
++	if (b67_board_param(text, "swctrlmap4_cfg", &cfg, 1) != 1 ||
++	    (cfg & ~BIT(2)) != 3)
++		return false;
++	for (band = 0; band < 2; band++) {
++		for (i = 0; i < 2 * ARRAY_SIZE(lines); i++) {
++			snprintf(key, sizeof(key), "swctrlmap4_%s%cg_fem%s",
++				 lines[i / 2], band ? '5' : '2',
++				 i % 2 ? "7to4" : "3to0");
++			v[i / 2][i % 2] = 0;
++			if (b67_board_param(text, key, &v[i / 2][i % 2], 1) != 1 &&
++			    is_2g == !band)
++				return false;
++		}
++		for (core = 0; core < ARRAY_SIZE(b->femctrl); core++) {
++			for (i = 0; i < ARRAY_SIZE(states[0]); i++) {
++				const int *w = v[states[!!(cfg & BIT(2))][i]];
++
++				b->femctrl[core][16 * band + i] =
++					(w[0] >> 4 * core & 0xf) |
++					(w[1] >> 4 * core & 0xf) << 4;
++			}
++			/* It can't send with the lines of the receiver */
++			if (is_2g == !band && b->femctrl[core][16 * band + 9] ==
++					      b->femctrl[core][16 * band + 2])
++				return false;
++		}
++	}
++	return true;
++}
++
+ static bool b67_board_parse(const char *text, bool is_2g, struct b67_board *b)
+ {
+ 	static const char * const curves[2][3] = {
+@@ -11402,6 +11449,8 @@ static bool b67_board_parse(const char *text, bool is_2g, struct b67_board *b)
+ 		return false;
+ 
+ 	memset(b, 0, sizeof(*b));
++	if (!b67_board_femctrl(text, is_2g, b))
++		return false;
+ 	for (band = 0; band < (is_2g ? 1 : B67_BOARD_BANDS); band++) {
+ 		w = &b->band[band];
+ 		for (core = 0; core < ARRAY_SIZE(w->detector); core++) {
+diff --git a/b67-next/phy_ax.c b/b67-next/phy_ax.c
+index 6564311..b97f0da 100644
+--- a/b67-next/phy_ax.c
++++ b/b67-next/phy_ax.c
+@@ -1806,12 +1806,15 @@ static void b67_phy_ax_band_tables(struct b67_wl *wl,
+ 				   const struct b67_phy_ax_tune *t)
+ {
+ 	const u16 *t0a = t->is_5g ? b67_axtab_0x0a_5g : b67_axtab_0x0a_2g;
++	const struct b67_board *b = wl->board.valid ? &wl->board : NULL;
+ 
+ 	if (t->is_5g)
+ 		fsleep(45);
+-	b67_axtab_write_bulk_locked(wl, 0x0a, 0x000, 16, 32, t0a);
++	b67_axtab_write_bulk_locked(wl, 0x0a, 0x000, 16, 32,
++				    b ? b->femctrl[0] : t0a);
+ 	fsleep(t->is_5g ? 46 : 41);
+-	b67_axtab_write_bulk_locked(wl, 0x0a, 0x100, 16, 32, t0a);
++	b67_axtab_write_bulk_locked(wl, 0x0a, 0x100, 16, 32,
++				    b ? b->femctrl[1] : t0a);
+ 	fsleep(t->is_5g ? 51 : 46);
+ 	b67_axtab_write_bulk_locked(wl, 0x07, 0x020, 16, 16,
+ 				    b67_axtab_0x07_0x020);
