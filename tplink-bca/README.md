@@ -21,14 +21,14 @@ Report problems here, not to OpenWrt.
 | | Archer AX73 v1 | Archer GX90 v1 |
 |---|---|---|
 | Cores, console, restart, watchdog | yes, 3 | yes, 4 |
-| LAN | yes, 1 Gb/s | yes, one socket tried |
+| LAN | yes, 1 Gb/s | yes, 1 Gb/s, one socket tried |
 | WAN | yes, 1 Gb/s | no: the 2.5G socket has no driver yet |
 | NAT | 940 Mb/s both ways with hardware flow offloading, a quarter of one core | not tried |
 | Flash | yes, OpenWrt in the first bank | read only, OpenWrt starts from RAM |
-| 5 GHz, BCM43684 | the firmware starts; access point see below | the chip answers, the driver was not tried |
+| 5 GHz, BCM43684 | the firmware starts; access point see below | the firmware starts |
 | 2.4 GHz, in the BCM6750 | no | no |
 | Second 5 GHz radio, in the BCM6755 | - | no |
-| USB | the controllers start | no, the kernel stops |
+| USB | the controllers start | the controllers start |
 | LEDs | yes | no |
 | Buttons | yes | not tried |
 | Temperature | yes | yes |

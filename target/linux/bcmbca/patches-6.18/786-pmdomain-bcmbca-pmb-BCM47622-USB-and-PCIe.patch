@@ -1,8 +1,10 @@
 From: mlody1212 <kudzo51@gmail.com>
 Subject: [PATCH] pmdomain: bcmbca-pmb: BCM47622: add USB and PCIe
 
-The domains of the USB host controllers and of PCIe. The PCIe SerDes has a
-power-down bit of its own, which has to be cleared after the zone is on.
+The domains of the USB host controllers and of PCIe. The USB block has four
+zones by its own capability register, not three as in the vendor's header; the
+last one is xHCI. The PCIe SerDes has a power-down bit of its own, which has to
+be cleared after the zone is on.
 
 Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
@@ -35,16 +37,17 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  };
  
  struct bcmbca_pmb_power_variant {
-@@ -102,6 +108,8 @@ static const struct bcmbca_pmb_power_variant bcm6846_power_variant = {
+@@ -102,6 +108,9 @@ static const struct bcmbca_pmb_power_variant bcm6846_power_variant = {
  };
  
  static const struct bcmbca_pmb_power_block bcm47622_crypto[] = { { 0, 1, 1 } };
-+static const struct bcmbca_pmb_power_block bcm47622_usb[] = { { 0, 4, 3 } };
++/* The chip reports four zones, one more than the vendor's header. It is xHCI. */
++static const struct bcmbca_pmb_power_block bcm47622_usb[] = { { 0, 4, 4 } };
 +static const struct bcmbca_pmb_power_block bcm47622_pcie0[] = { { 1, 17, 1 } };
  
  static const struct bcmbca_pmb_power_data bcm47622_domains[] = {
  	[BCM6755_PD_CRYPTO] = {
-@@ -109,6 +117,17 @@ static const struct bcmbca_pmb_power_data bcm47622_domains[] = {
+@@ -109,6 +118,17 @@ static const struct bcmbca_pmb_power_data bcm47622_domains[] = {
  		.blocks = bcm47622_crypto,
  		.num_blocks = ARRAY_SIZE(bcm47622_crypto),
  	},
@@ -62,7 +65,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  };
  
  static const struct bcmbca_pmb_power_variant bcm47622_power_variant = {
-@@ -140,6 +159,26 @@ static int bcmbca_pmb_zone_off(struct bcmbca_pmb_power_domain *pd,
+@@ -140,6 +160,26 @@ static int bcmbca_pmb_zone_off(struct bcmbca_pmb_power_domain *pd,
  					value & BCM6846_ZONE_POWER_OFF, 10, 10000);
  }
  
@@ -89,7 +92,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  static int bcmbca_pmb_power_on(struct generic_pm_domain *genpd)
  {
  	struct bcmbca_pmb_power_domain *pd = container_of(genpd, typeof(*pd), genpd);
-@@ -176,7 +215,7 @@ static int bcmbca_pmb_power_on(struct generic_pm_domain *genpd)
+@@ -176,7 +216,7 @@ static int bcmbca_pmb_power_on(struct generic_pm_domain *genpd)
  				goto rollback;
  		}
  	}
@@ -98,7 +101,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  rollback:
  	dev_err(pd->dev, "%s power-up failed at bus %u device %u zone %u: %d\n",
-@@ -198,6 +237,10 @@ static int bcmbca_pmb_power_off(struct generic_pm_domain *genpd)
+@@ -198,6 +238,10 @@ static int bcmbca_pmb_power_off(struct generic_pm_domain *genpd)
  	unsigned int i;
  	int ret;
  
@@ -115,7 +118,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  /* SPU crypto accelerator (bus 0, device 1, one zone) */
  #define BCM6755_PD_CRYPTO	0
-+/* USB host controllers (bus 0, device 4, three zones) */
++/* USB host controllers (bus 0, device 4, four zones) */
 +#define BCM6755_PD_USB		1
 +/* PCIe controller and its SerDes (bus 1, device 17, one zone) */
 +#define BCM6755_PD_PCIE0	2
