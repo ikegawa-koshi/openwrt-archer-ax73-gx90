@@ -83,6 +83,8 @@
 #define  TOPCTRL_RX_FLUSH		(SP_TOPCTRL + 0x04)
 #define  TOPCTRL_TX_FLUSH		(SP_TOPCTRL + 0x08)
 
+#define  TOPCTRL_SWAP_CFG		(SP_TOPCTRL + 0x20)
+#define   SWAP_CFG_SPE			GENMASK(13, 12)
 
 #define SP_RXCHK			0x0300
 #define  RXCHK_CONTROL			(SP_RXCHK + 0x00)
@@ -193,6 +195,19 @@
 #define  TDMA_TIER1_ARB_QUEUE_EN	(SP_TDMA + 0x8b0)
 #define  TDMA_TIER2_ARB_CTRL		(SP_TDMA + 0x8d0)
 
+/* Packet engine: edits the frames whose descriptors have a command list */
+#define SP_SPE				0x6000
+#define  SPE_CONTROL			(SP_SPE + 0x00)
+#define   SPE_EN			BIT(0)
+#define  SPE_CACHE_CMD			(SP_SPE + 0x50)
+#define   SPE_CACHE_LIST		GENMASK(15, 0)
+#define   SPE_CACHE_INVALIDATE		0	/* bits 17:16 */
+#define   SPE_CACHE_BUSY		BIT(18)
+#define  SPE_LIST_ADDR_LO		(SP_SPE + 0x54)
+#define  SPE_LIST_ADDR_HI		(SP_SPE + 0x58)
+#define  SPE_CACHE_MISSES		(SP_SPE + 0x60)
+#define  SPE_CACHE_HITS			(SP_SPE + 0x64)
+
 /* INTRL2[k] / INTC[k] drive interrupt line k of the SYSTEMPORT */
 #define SP_NUM_INTRL2			(SP_IRQ_TX + SP_NUM_TXQ)
 #define SP_INTRL2(k)			(0x8200 + (k) * 0x20)
@@ -210,7 +225,10 @@
 #define SP_IRQ_RX			0
 #define SP_IRQ_TX			1
 #define SP_NUM_TXQ			4
-#define SP_NUM_TDMAQ			SP_NUM_TXQ
+/* TDMA queues for offloaded flows, one for each SYSTEMPORT they come from */
+#define SP_NUM_FWDQ			2
+#define SP_FWDQ(id)			(SP_NUM_TXQ + (id))
+#define SP_NUM_TDMAQ			(SP_NUM_TXQ + SP_NUM_FWDQ)
 
 /* DMA descriptor word 1, status bits as in the upstream bcmsysport.h */
 #define DESC_ADDR_HI			GENMASK(7, 0)
@@ -255,10 +273,16 @@ struct bcmbca_sp_rsb {
 	__le32 ports;
 };
 
+#define RSB_L3_LEN			GENMASK(15, 0)
+#define RSB_L3_OFFSET			GENMASK(31, 24)	/* behind the RSB */
 #define RSB_INFO_HASH			GENMASK(15, 0)
+/* SYN, FIN or RST, fragment, TTL, IP options, version */
+#define RSB_INFO_EXCEPTION		(GENMASK(21, 19) | GENMASK(17, 16))
 #define RSB_INFO_FRAGMENT		BIT(17)
 #define RSB_INFO_UDP			BIT(22)
 #define RSB_INFO_TCP			BIT(23)
+#define RSB_INFO_L3_TYPE		GENMASK(31, 24)
+#define  RSB_INFO_L3_TYPE_IPV4		1	/* no VLAN, PPPoE or tunnel */
 
 #define SP_RX_RING_SIZE			512
 #define SP_RX_RING_BYTES	(SP_RX_RING_SIZE * 2 * sizeof(u32))
@@ -275,6 +299,13 @@ struct bcmbca_sp_rsb {
 #define SP_TX_LOCRAM_SIZE		32
 #define SP_TX_STOP_THRESH		(MAX_SKB_FRAGS + 1)
 #define SP_TX_WAKE_THRESH		(2 * SP_TX_STOP_THRESH)
+/* Ring for the frames of offloaded flows, and the buffers they come back to */
+#define SP_FWD_RING_SIZE		512
+#define SP_FWD_RING_BYTES (SP_FWD_RING_SIZE * sizeof(struct bcmbca_sp_tx_desc))
+#define SP_RX_SPARE			512
+/* Command lists of the packet engine, one for each offloaded flow */
+#define SP_FLOW_LISTS			2048
+#define SP_FLOW_LIST_BYTES		128
 /* Without FCS, has to fit one buffer */
 #define SP_MAX_FRAME_LEN		2004
 
@@ -307,9 +338,45 @@ struct bcmbca_sp_txq {
 	u16 cons ____cacheline_aligned_in_smp;
 };
 
+struct bcmbca_sp_rx_buf {
+	struct page *page;
+	dma_addr_t dma;		/* where the status block goes */
+};
+
+/* A received frame on its way out through another SYSTEMPORT */
+struct bcmbca_sp_fwd_slot {
+	struct page_pool *pool;
+	struct page *page;
+	dma_addr_t rx_dma;
+	dma_addr_t dma;
+	unsigned int len;
+};
+
+struct bcmbca_sp_fwdq {
+	struct bcmbca_sp_tx_desc *ring;
+	dma_addr_t ring_dma;
+
+	/* All below belongs to the RX NAPI of the SYSTEMPORT that sends */
+	u16 prod ____cacheline_aligned_in_smp;
+	u16 cons;
+	unsigned int new_packets;
+	unsigned int new_bytes;
+	unsigned long packets;
+	unsigned long drops;
+	unsigned long last_sent;
+	struct bcmbca_sp_fwd_slot slots[SP_FWD_RING_SIZE];
+};
+
+/* The last descriptors that can use a command list which is free again */
+struct bcmbca_sp_list {
+	u16 prod;
+	u16 fwdq;
+};
+
 struct bcmbca_sp {
 	struct device *dev;
 	struct net_device *ndev;
+	u32 id;
 	void __iomem *base;
 	struct bcm47622_misc *misc;
 
@@ -324,13 +391,25 @@ struct bcmbca_sp {
 	spinlock_t umac_lock;	/* protects UMAC_CMD */
 
 	struct page_pool *page_pool;
-	struct page *rx_pages[SP_RX_RING_SIZE];
+	struct bcmbca_sp_rx_buf rx_bufs[SP_RX_RING_SIZE];
+	/* Buffers of forwarded frames, they go into the RX ring again first */
+	struct bcmbca_sp_rx_buf spare[SP_RX_SPARE];
+	unsigned int num_spare;
 	__le32 *rx_ring;
 	dma_addr_t rx_ring_dma;
 	u16 rx_cons;
 	u16 rx_discards;
 
 	struct bcmbca_sp_txq txqs[SP_NUM_TXQ];
+
+	/* What other SYSTEMPORTs send out here, see bcmbca_sysport_flow.h */
+	bool fwd_up;		/* it has a link */
+	struct bcmbca_sp_fwdq fwdqs[SP_NUM_FWDQ];
+	void *lists;
+	dma_addr_t lists_dma;
+	unsigned int next_list;
+	DECLARE_BITMAP(lists_used, SP_FLOW_LISTS);
+	struct bcmbca_sp_list lists_free[SP_FLOW_LISTS];
 
 	u32 rx_frames;
 	u32 rx_usecs;
@@ -540,8 +619,7 @@ static void bcmbca_sp_umac_init(struct bcmbca_sp *priv)
 
 static void bcmbca_sp_rx_desc_set(struct bcmbca_sp *priv, unsigned int idx)
 {
-	dma_addr_t dma = page_pool_get_dma_addr(priv->rx_pages[idx]) +
-			 SP_RX_BUF_OFFSET;
+	dma_addr_t dma = priv->rx_bufs[idx].dma;
 
 	/* The RDMA only looks at it once RDMA_CINDEX is updated */
 	priv->rx_ring[2 * idx] = cpu_to_le32(lower_32_bits(dma));
@@ -575,6 +653,8 @@ static bool bcmbca_sp_has_brcm_tag(struct bcmbca_sp *priv)
 #endif
 }
 
+static const struct net_device_ops bcmbca_sp_netdev_ops;
+
 /* The TDMA only reads the ring once its queue is enabled */
 static void bcmbca_sp_tdma_ring_init(struct bcmbca_sp *priv, unsigned int q,
 				     dma_addr_t dma, unsigned int size)
@@ -590,6 +670,8 @@ static void bcmbca_sp_tdma_ring_init(struct bcmbca_sp *priv, unsigned int q,
 	sp_write(priv, TDMA_MAX_THRESHOLD(q),
 		 FIELD_PREP(TDMA_MAX_THRESHOLD_MAX, SP_TX_LOCRAM_SIZE));
 }
+
+#include "bcmbca_sysport_flow.h"
 
 static void bcmbca_sp_dma_init(struct bcmbca_sp *priv)
 {
@@ -635,6 +717,8 @@ static void bcmbca_sp_dma_init(struct bcmbca_sp *priv)
 		priv->txqs[q].prod = 0;
 		priv->txqs[q].cons = 0;
 	}
+
+	bcmbca_sp_fwd_init(priv);
 
 	bcmbca_sp_set_coalesce_regs(priv);
 
@@ -800,12 +884,28 @@ static void bcmbca_sp_rx_free(struct bcmbca_sp *priv)
 		return;
 	}
 
-	for (i = 0; i < SP_RX_RING_SIZE && priv->rx_pages[i]; i++) {
-		page_pool_put_full_page(priv->page_pool, priv->rx_pages[i], false);
-		priv->rx_pages[i] = NULL;
+	for (i = 0; i < SP_RX_RING_SIZE && priv->rx_bufs[i].page; i++) {
+		page_pool_put_full_page(priv->page_pool, priv->rx_bufs[i].page,
+					false);
+		priv->rx_bufs[i].page = NULL;
 	}
+	while (priv->num_spare)
+		page_pool_put_full_page(priv->page_pool,
+					priv->spare[--priv->num_spare].page,
+					false);
 
 	page_pool_destroy(priv->page_pool);
+}
+
+static int bcmbca_sp_rx_buf_alloc(struct bcmbca_sp *priv,
+				  struct bcmbca_sp_rx_buf *buf, gfp_t gfp)
+{
+	buf->page = page_pool_alloc_pages(priv->page_pool, gfp);
+	if (unlikely(!buf->page))
+		return -ENOMEM;
+	buf->dma = page_pool_get_dma_addr(buf->page) + SP_RX_BUF_OFFSET;
+
+	return 0;
 }
 
 static int bcmbca_sp_rx_alloc(struct bcmbca_sp *priv)
@@ -828,9 +928,7 @@ static int bcmbca_sp_rx_alloc(struct bcmbca_sp *priv)
 		return PTR_ERR(priv->page_pool);
 
 	for (i = 0; i < SP_RX_RING_SIZE; i++) {
-		priv->rx_pages[i] = page_pool_alloc_pages(priv->page_pool,
-							  GFP_KERNEL);
-		if (!priv->rx_pages[i]) {
+		if (bcmbca_sp_rx_buf_alloc(priv, &priv->rx_bufs[i], GFP_KERNEL)) {
 			bcmbca_sp_rx_free(priv);
 			return -ENOMEM;
 		}
@@ -904,7 +1002,8 @@ static int bcmbca_sp_rx(struct bcmbca_sp *priv, int budget)
 
 	while (done < budget && priv->rx_cons != pidx) {
 		unsigned int idx = priv->rx_cons % SP_RX_RING_SIZE;
-		struct page *page = priv->rx_pages[idx], *new;
+		struct page *page = priv->rx_bufs[idx].page;
+		dma_addr_t dma = priv->rx_bufs[idx].dma;
 		struct bcmbca_sp_rsb *rsb;
 		struct sk_buff *skb;
 		u32 status, info;
@@ -913,12 +1012,27 @@ static int bcmbca_sp_rx(struct bcmbca_sp *priv, int budget)
 		priv->rx_cons++;
 		done++;
 
-		new = page_pool_dev_alloc_pages(priv->page_pool);
-		if (unlikely(!new)) {
-			DEV_STATS_INC(ndev, rx_dropped);
-			continue;
+		if (priv->num_spare) {
+			struct bcmbca_sp_rx_buf *spare;
+
+			/* The CPU has only read the status block of it */
+			spare = &priv->spare[--priv->num_spare];
+			dma_sync_single_for_device(priv->dev, spare->dma,
+						   SP_RX_HEAD_LEN,
+						   DMA_FROM_DEVICE);
+			priv->rx_bufs[idx] = *spare;
+		} else {
+			struct bcmbca_sp_rx_buf new;
+
+			if (unlikely(bcmbca_sp_rx_buf_alloc(priv, &new,
+							    GFP_ATOMIC | __GFP_NOWARN))) {
+				DEV_STATS_INC(ndev, rx_dropped);
+				/* The old buffer is used again */
+				bcmbca_sp_rx_desc_set(priv, idx);
+				continue;
+			}
+			priv->rx_bufs[idx] = new;
 		}
-		priv->rx_pages[idx] = new;
 		bcmbca_sp_rx_desc_set(priv, idx);
 
 		page_pool_dma_sync_for_cpu(priv->page_pool, page, 0,
@@ -930,6 +1044,13 @@ static int bcmbca_sp_rx(struct bcmbca_sp *priv, int budget)
 		len = FIELD_GET(DESC_LEN, status);
 		if (unlikely(!bcmbca_sp_rx_frame_ok(priv, status, len))) {
 			page_pool_recycle_direct(priv->page_pool, page);
+			continue;
+		}
+
+		if (READ_ONCE(bcmbca_sp_num_flows) &&
+		    bcmbca_sp_fwd(priv, page, dma, rsb, len - SP_RX_PREFIX_LEN)) {
+			packets++;
+			bytes += len - SP_RX_PREFIX_LEN;
 			continue;
 		}
 
@@ -961,6 +1082,7 @@ static int bcmbca_sp_rx(struct bcmbca_sp *priv, int budget)
 	if (!done)
 		return 0;
 
+	bcmbca_sp_fwd_kick(priv);
 	sp_write(priv, RDMA_CINDEX(0), priv->rx_cons);
 
 	tstats = this_cpu_ptr(ndev->tstats);
@@ -984,6 +1106,7 @@ static int bcmbca_sp_rx_poll(struct napi_struct *napi, int budget)
 	/* Ack before looking at the ring so that new events are not lost */
 	sp_write(priv, SP_INTRL2(SP_IRQ_RX) + INTRL2_CLEAR, BIT(0));
 
+	bcmbca_sp_fwd_reclaim(priv);
 	done = bcmbca_sp_rx(priv, budget);
 
 	if (done < budget && napi_complete_done(napi, done))
@@ -1224,6 +1347,7 @@ static void bcmbca_sp_dma_stop(struct bcmbca_sp *priv)
 		bcmbca_sp_tx_free(&priv->txqs[q]);
 		netdev_tx_reset_subqueue(priv->ndev, q);
 	}
+	bcmbca_sp_fwd_free(priv);
 }
 
 static int bcmbca_sp_up(struct bcmbca_sp *priv)
@@ -1264,6 +1388,7 @@ static void bcmbca_sp_down(struct bcmbca_sp *priv)
 	priv->up = false;
 
 	phylink_stop(priv->phylink);
+	bcmbca_sp_fwd_down(priv);
 
 	/* NAPI first, so that TX completion cannot wake the queues again */
 	napi_disable(&priv->rx_napi);
@@ -1389,6 +1514,7 @@ static const struct net_device_ops bcmbca_sp_netdev_ops = {
 	.ndo_set_mac_address = bcmbca_sp_set_mac_address,
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_eth_ioctl = bcmbca_sp_ioctl,
+	.ndo_setup_tc = bcmbca_sp_setup_tc,
 };
 
 static int bcmbca_sp_get_link_ksettings(struct net_device *ndev,
@@ -1504,6 +1630,10 @@ static void bcmbca_sp_get_rmon_stats(struct net_device *ndev,
 static const char bcmbca_sp_stat_names[][ETH_GSTRING_LEN] = {
 	"rbuf_overflow_discards",
 	"rbuf_error_packets",
+	"flow_tx_packets",
+	"flow_tx_drops",
+	"flow_list_cache_hits",
+	"flow_list_cache_misses",
 };
 
 static int bcmbca_sp_get_sset_count(struct net_device *ndev, int sset)
@@ -1523,8 +1653,18 @@ static void bcmbca_sp_get_ethtool_stats(struct net_device *ndev,
 {
 	struct bcmbca_sp *priv = netdev_priv(ndev);
 
+	unsigned int i;
+
 	data[0] = sp_read(priv, RBUF_OVFL_DISC_CNTR);
 	data[1] = sp_read(priv, RBUF_ERR_PKT_CNTR);
+	data[2] = 0;
+	data[3] = 0;
+	for (i = 0; i < SP_NUM_FWDQ; i++) {
+		data[2] += READ_ONCE(priv->fwdqs[i].packets);
+		data[3] += READ_ONCE(priv->fwdqs[i].drops);
+	}
+	data[4] = sp_read(priv, SPE_CACHE_HITS);
+	data[5] = sp_read(priv, SPE_CACHE_MISSES);
 }
 
 static int bcmbca_sp_get_coalesce(struct net_device *ndev,
@@ -1612,6 +1752,8 @@ static void bcmbca_sp_mac_link_down(struct phylink_config *config,
 {
 	struct bcmbca_sp *priv = phylink_config_to_sp(config);
 
+	/* Offloaded flows go through the network stack without a link */
+	WRITE_ONCE(priv->fwd_up, false);
 	bcmbca_sp_umac_cmd_maskset(priv, CMD_TX_EN | CMD_RX_EN, 0);
 
 	if (phy_interface_mode_is_rgmii(interface))
@@ -1678,6 +1820,7 @@ static void bcmbca_sp_mac_link_up(struct phylink_config *config,
 		writel(ib_status, priv->misc->base + MISC_RGMII_IB_STATUS);
 
 	bcmbca_sp_umac_cmd_maskset(priv, 0, CMD_TX_EN | CMD_RX_EN);
+	WRITE_ONCE(priv->fwd_up, true);
 }
 
 static const struct phylink_mac_ops bcmbca_sp_phylink_ops = {
@@ -1843,8 +1986,8 @@ static int bcmbca_sp_probe(struct platform_device *pdev)
 	struct bcmbca_sp *priv;
 	struct net_device *ndev;
 	unsigned int q;
-	u32 id, rev;
 	int err;
+	u32 rev;
 
 	ndev = devm_alloc_etherdev_mqs(dev, sizeof(*priv), SP_NUM_TXQ, 1);
 	if (!ndev)
@@ -1882,12 +2025,12 @@ static int bcmbca_sp_probe(struct platform_device *pdev)
 	if (err)
 		return dev_err_probe(dev, err, "invalid phy-mode\n");
 
-	err = bcmbca_sp_get_misc(priv, &id);
+	err = bcmbca_sp_get_misc(priv, &priv->id);
 	if (err)
 		return err;
 
 	if (phy_interface_mode_is_rgmii(phy_mode)) {
-		err = bcmbca_sp_rgmii_init(priv, id);
+		err = bcmbca_sp_rgmii_init(priv, priv->id);
 		if (err)
 			return err;
 	}
@@ -1897,6 +2040,9 @@ static int bcmbca_sp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, err, "failed to set DMA mask\n");
 
 	err = bcmbca_sp_alloc_rings(priv);
+	if (err)
+		return err;
+	err = bcmbca_sp_flow_alloc(priv);
 	if (err)
 		return err;
 
@@ -1919,6 +2065,7 @@ static int bcmbca_sp_probe(struct platform_device *pdev)
 	ndev->vlan_features = NETIF_F_SG | NETIF_F_HW_CSUM;
 	ndev->hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_RXCSUM |
 			    NETIF_F_RXHASH;
+	ndev->hw_features |= NETIF_F_HW_TC;
 	ndev->features |= ndev->hw_features;
 
 	priv->phylink_config.dev = &ndev->dev;
@@ -1934,7 +2081,7 @@ static int bcmbca_sp_probe(struct platform_device *pdev)
 	 * The second SYSTEMPORT has the SerDes when it is not on RGMII. The
 	 * driver of the PHY behind it sets the SerDes up.
 	 */
-	if (id == 1) {
+	if (priv->id == 1) {
 		__set_bit(PHY_INTERFACE_MODE_SGMII,
 			  priv->phylink_config.supported_interfaces);
 		__set_bit(PHY_INTERFACE_MODE_2500BASEX,
@@ -1967,6 +2114,10 @@ static int bcmbca_sp_probe(struct platform_device *pdev)
 	}
 
 	err = bcmbca_sp_request_irqs(priv, pdev);
+	if (err)
+		return err;
+
+	err = bcmbca_sp_flow_register(priv);
 	if (err)
 		return err;
 
