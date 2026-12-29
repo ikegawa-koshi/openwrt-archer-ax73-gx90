@@ -146,15 +146,47 @@ Wi-Fi on, open Network, Wireless, Edit in LuCI, set your country under Advanced 
 Security, and then press Enable. The country is needed: without one the channels of the GX90 may not be used for an
 access point, and on the AX73 only channels 36 to 48 may.
 
-## For ports to other routers
+## Adding your router
 
-The kernel patches are for the chips, not for these two boards, so another router with one of them needs little more
-than a device tree of its own. Known ones with the chip of the AX73: the Netgear RAX50v2, which has
-[a port of its own](https://github.com/negrusti/RAX50v2), and TP-Link's VX220-G2u, a DSL router with a BCM63177 of the
-same family (its DSL part has no driver). The board table in the
-vendor's GPL code (`boardparms_63178.c`, `boardparms_47622.c`) tells how a board is wired.
+Other routers with the BCM6750 or the BCM6755 are welcome here. The kernel patches are for the chips and not for single
+boards, so a new router should need little more than the files of its own board. In one tree a fix helps all of the
+routers, and OpenWrt and Linux get one set of patches instead of several that do nearly the same.
 
-- `target/linux/bcmbca/dts/bcm6750.dtsi`: what is missing for this chip in Linux
+1. **Open an issue first**, with the router, its version and the boot log from the serial console. Somebody may be
+   working on it already. Take out MAC addresses, serial numbers and passwords.
+2. **Copy the whole flash** before you change anything, and keep the copy to yourself. The calibration of the radios in
+   it exists only once.
+3. **Add the board.** The ASUS RT-AX3000 is an example with everything in
+   [one commit](https://github.com/mlody1212/openwrt-archer-ax73-gx90/commit/231d6353dd):
+   - its device tree in `target/linux/bcmbca/dts/`, on top of `bcm6750.dtsi`. For the BCM6755 look at the one of the GX90.
+   - its image in `target/linux/bcmbca/image/cortexa7_hwfpe.mk`
+   - its sockets and LEDs in `target/linux/bcmbca/base-files/etc/board.d/`
+   - its configuration in `tplink-bca/profiles/`
+
+   How a board is wired is in the board table of the vendor's GPL code: `boardparms_63178.c` for the BCM6750,
+   `boardparms_47622.c` for the BCM6755.
+4. **Start it from RAM only**, with all of the flash read-only in the device tree, until the network works and you know
+   how to recover the router.
+5. **Send a pull request** and write what you tested on your router. Your commits keep your name.
+
+Two rules for `main`:
+
+- Changes to what the routers share, like the drivers for Ethernet, the switch and the Wi-Fi, start in a branch of their
+  own. They go into `main` after a test on the routers that are here already.
+- No vendor firmware, no images and no copies of a flash, see [FIRMWARE.md](FIRMWARE.md).
+
+Other routers with the chip of the AX73:
+
+- ASUS RT-AX3000, also sold as the RT-AX58U v1: starts from RAM, in the branch
+  [`rt-ax3000`](https://github.com/mlody1212/openwrt-archer-ax73-gx90/tree/rt-ax3000). Its owner tested it in
+  [issue 1](https://github.com/mlody1212/openwrt-archer-ax73-gx90/issues/1).
+- Buffalo WSR-5400AX6: somebody works on it, see [#27323](https://github.com/openwrt/openwrt/pull/27323).
+- Netgear RAX50v2: has [a port of its own](https://github.com/negrusti/RAX50v2).
+- TP-Link VX220-G2u: a DSL router with a BCM63177 of the same family. Its DSL part has no driver.
+
+What is there for the chips:
+
+- `target/linux/bcmbca/dts/bcm6750.dtsi`: what is missing for the BCM6750 in Linux
 - `target/linux/bcmbca/dts/bcm47622-pcie-usb.dtsi`: PCIe and USB of the BCM47622 and BCM6755
 - `target/linux/bcmbca/patches-6.18/786-*`, `791-*` to `796-*`: power domains, LEDs, switch, USB, PCIe, Ethernet
 
