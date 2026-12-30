@@ -14,6 +14,7 @@ Subcommands:
   jffs2     JFFS2 boot partition of the TP-Link boards
   ram-elf   kernel, DTB and initramfs in one file for the "r" command of CFE,
             which starts it from RAM
+  aoss      tar with the three files that the CFE of Buffalo loads by TFTP
 
 Record list (METADATA volumes and the boot files)
 -------------------------------------------------
@@ -77,11 +78,13 @@ UBI volumes of a slot-ubi image, in this order:
 
 import argparse
 import hashlib
+import io
 import lzma
 import os
 from pathlib import Path
 import struct
 import subprocess
+import tarfile
 import tempfile
 import zlib
 
@@ -91,6 +94,7 @@ LEB_SIZE = 126976
 KERNEL_LEBS = 128
 
 # Memory map of the BCM47622 CFE, check it before adding other SoCs
+KERNEL_ADDR = 0x18000       # where the kernel is linked to run
 CFE_RAM_BASE = 0xf00000     # CFE RAM, the kernel must end below it
 DTB_ADDR = 0x8000
 # CFE refuses DTBs above 0x7c00 bytes, but then opens them with 0x800 bytes
@@ -356,6 +360,31 @@ def ram_elf(args):
                             + bytes(40))
 
 
+def aoss(args):
+    """Put kernel, DTB and initramfs into a tar, with the names CFE asks for."""
+    kernel = args.kernel.read_bytes()
+    dtb = args.dtb.read_bytes()
+    if len(dtb) > DTB_MAX:
+        raise ValueError(f"DTB is {len(dtb)} bytes, CFE takes at most {DTB_MAX}")
+    end = KERNEL_ADDR + len(kernel)
+    if end > CFE_RAM_BASE:
+        raise ValueError(f"the kernel ends at {end:#x}, CFE RAM is at {CFE_RAM_BASE:#x}")
+    # One segment with the plain kernel, at the address it has from flash
+    ident = b"\x7fELF\x01\x01\x01" + bytes(9)
+    elf = ident + struct.pack("<HHIIIIIHHHHHH", 2, 40, 1, KERNEL_ADDR, 52, 0,
+                              0x05000000, 52, 32, 1, 40, 0, 0)
+    elf += struct.pack("<8I", 1, 0x1000, KERNEL_ADDR, KERNEL_ADDR, len(kernel),
+                       len(kernel), 7, 0x1000)
+    files = {".dtb": dtb, "_ramdisk": args.initrd.read_bytes(),
+             "_vmlinux": elf.ljust(0x1000, b"\0") + kernel}
+    with tarfile.open(args.output, "w", format=tarfile.USTAR_FORMAT) as tar:
+        for suffix, data in files.items():
+            info = tarfile.TarInfo(args.name + suffix)
+            info.size = len(data)
+            info.mtime = int(os.environ.get("SOURCE_DATE_EPOCH", 0))
+            tar.addfile(info, io.BytesIO(data))
+
+
 def slot_ubi(args):
     with tempfile.TemporaryDirectory(dir=args.output.parent) as directory:
         tmp = Path(directory)
@@ -448,6 +477,13 @@ def main():
                    "kernel, needs --dtb")
     p.add_argument("-o", "--output", type=Path, required=True)
     p.set_defaults(func=ram_elf)
+    p = commands.add_parser("aoss", help="files for the TFTP boot of Buffalo")
+    p.add_argument("--kernel", type=Path, required=True, help="arch/arm/boot/Image")
+    p.add_argument("--dtb", type=Path, required=True, help="device tree blob")
+    p.add_argument("--initrd", type=Path, required=True, help="initramfs")
+    p.add_argument("--name", required=True, help="start of the file names")
+    p.add_argument("-o", "--output", type=Path, required=True)
+    p.set_defaults(func=aoss)
     args = parser.parse_args()
     try:
         args.func(args)

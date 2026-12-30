@@ -76,6 +76,15 @@ define Build/cfe-ram-elf
 		-o $@
 endef
 
+# The three files that the CFE of Buffalo loads by TFTP when the AOSS button is
+# held at power-on, in a tar
+define Build/cfe-aoss
+	$(CFE_IMAGE) aoss --kernel $@ --dtb $(KDIR)/image-$(DEVICE_DTS).dtb \
+		--initrd $(KDIR)/initrd$(if $(TARGET_PER_DEVICE_ROOTFS),.$(ROOTFS_ID/$(DEVICE_NAME))).cpio$(strip $(call Build/initrd_compression)) \
+		--name $(1) -o $@.new
+	mv $@.new $@
+endef
+
 define Device/Default
   PROFILES := Default
   DEVICE_DTS = $$(SOC)-$(subst _,-,$(1))
