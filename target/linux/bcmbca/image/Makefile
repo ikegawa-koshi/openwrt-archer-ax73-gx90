@@ -39,10 +39,12 @@ define Build/cfe-bootfs
 		--cferam $(CFE_RAM_FILE) --cferam-sha256 $(CFE_RAM_SHA256) -o $@
 endef
 
-# Raw pureUBI image of one firmware slot (uncommitted METADATA)
+# Raw pureUBI image of one firmware slot (uncommitted METADATA, or none
+# with the argument "empty-metadata")
 define Build/cfe-ubi
 	$(CFE_IMAGE) slot-ubi --bootfs $(IMAGE_KERNEL) --rootfs $(IMAGE_ROOTFS) \
-		--peb-size $(BLOCKSIZE:%k=%KiB) --page-size $(PAGESIZE) -o $@
+		--peb-size $(BLOCKSIZE:%k=%KiB) --page-size $(PAGESIZE) \
+		$(if $(1),--$(1)) -o $@
 endef
 
 # WFI tag for CFE rescue (TFTP and web) and the stock web UI

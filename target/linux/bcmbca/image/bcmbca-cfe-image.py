@@ -46,6 +46,9 @@ cferam.000 "998"), which never wins over a committed slot. To commit a slot,
 rewrite both volumes with cferam.000 = "%03d" % ((seq of the running slot
 + 1) % 1000) and committed = "1".
 
+With --empty-metadata the two volumes are left empty, for boards whose
+sysupgrade fills them after the slot is written.
+
 The boot-file volume (vol 10) holds the records cferam.000 (vendor CFE RAM),
 vmlinux.lz and the DTB (e.g. 947622.dtb), sorted by name. vmlinux.lz is a
 20 byte header of little endian u32 {load, entry, len(lzma), "BRCM", 0}
@@ -357,10 +360,12 @@ def slot_ubi(args):
     with tempfile.TemporaryDirectory(dir=args.output.parent) as directory:
         tmp = Path(directory)
         (tmp / "metadata").write_bytes(DEFAULT_METADATA)
+        metadata = ("vol_size=1KiB" if args.empty_metadata
+                    else f"image={tmp / 'metadata'}")
         volumes = [
             (10, "filestruct_full.bin", "static", f"image={args.bootfs}"),
-            (1, "METADATA", "dynamic", f"image={tmp / 'metadata'}"),
-            (2, "METADATACOPY", "dynamic", f"image={tmp / 'metadata'}"),
+            (1, "METADATA", "dynamic", metadata),
+            (2, "METADATACOPY", "dynamic", metadata),
             (0, "rootfs", "dynamic", f"image={args.rootfs}"),
             (3, "rootfs_data", "dynamic",
              "vol_size=1MiB\nvol_flags=autoresize"),
@@ -413,6 +418,8 @@ def main():
                    help="squashfs image")
     p.add_argument("--peb-size", required=True, help="ubinize -p")
     p.add_argument("--page-size", required=True, help="ubinize -m")
+    p.add_argument("--empty-metadata", action="store_true",
+                   help="leave METADATA and METADATACOPY empty")
     p.add_argument("-o", "--output", type=Path, required=True)
     p.set_defaults(func=slot_ubi)
     p = commands.add_parser("jffs2", help="JFFS2 boot partition (TP-Link)")
